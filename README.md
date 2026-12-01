@@ -42,6 +42,7 @@ congress_trades all --from-year 2014          # everything above, in order
 D1 bills per row written, so every step writes only what changed:
 
 - **Prices:** a new ticker gets its 10-year history once. After that only trading days from the last stored day onward are fetched and written, so a daily run adds about one row per ticker.
+- **Filings:** every House and Senate filing processed is recorded in `filings` (loaded, empty, or failed), so each is downloaded once. Filings with no stock trades are not fetched again; failures are retried on later runs, up to 3 attempts. To re-check empty filings after a parser change, delete their rows: `DELETE FROM filings WHERE status = 'empty'`.
 - **Trades, committees, holdings:** rows are inserted if missing and updated only when a value differs. Ended committee memberships and holding periods that no longer apply are deleted individually.
 - **ROI and days held:** these change every day, so they are computed in views (`trade_returns`, `holdings_detail`) from stored entry prices and the latest close, not rewritten.
 - **Look-backs:** the 25 period snapshots per ticker are upserted only when their values change (in practice once per trading day).
