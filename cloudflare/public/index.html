@@ -79,6 +79,7 @@ td.nowrap { white-space: nowrap; }
 .start { background: var(--accent); color: #fff; border: 0; border-radius: 8px; padding: 7px 14px; font: inherit; cursor: pointer; }
 .start:disabled { opacity: .5; cursor: default; }
 #st-start-msg { margin: 8px 0 0; }
+.chip.delisted { background: var(--down); color: #fff; cursor: help; }
 </style>
 </head>
 <body>
@@ -100,6 +101,11 @@ td.nowrap { white-space: nowrap; }
       <h2>Most popular stocks currently held</h2>
       <p class="note">Positions bought and not yet reported as fully sold, counted by distinct politician.</p>
       <div id="popular"></div>
+    </div>
+    <div class="card">
+      <h2>Delisted and missing stocks</h2>
+      <p class="note">Traded stocks with no current price data, and what SEC filings say happened to them (merger, bankruptcy, delisting).</p>
+      <div id="delisted"></div>
     </div>
   </section>
 
@@ -191,7 +197,9 @@ const chips = (xs, max = 6) => {
   const more = list.length > max ? `<span class="nm">+${list.length - max} more</span>` : "";
   return list.slice(0, max).map((x) => `<span class="chip">${esc(x)}</span>`).join("") + more || '<span class="nm">—</span>';
 };
-const stock = (t, n) => `<span class="tk">${esc(t)}</span>${n ? `<div class="nm">${esc(n)}</div>` : ""}`;
+// Stock cell; `row` may carry stock_status / stock_reason from SEC EDGAR.
+const stock = (t, n, row) => `<span class="tk">${esc(t)}</span>${row?.stock_status === "delisted"
+  ? ` <span class="chip delisted" title="${esc(row.stock_reason)}">delisted</span>` : ""}${n ? `<div class="nm">${esc(n)}</div>` : ""}`;
 
 async function api(path) {
   const r = await fetch(path);
@@ -232,13 +240,21 @@ function show(tab) {
 document.querySelector("nav").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) show(b.dataset.tab); });
 
 // (a) Most held
-loaders.popular = () => render($("#popular"), "/api/popular?limit=30", (rows) => {
+const REASONS = { spac_merger: "SPAC merger", merger: "Merged / acquired", bankruptcy: "Bankruptcy",
+  listing_failure: "Listing-rule failure", deregistered: "Deregistered", delisted: "Delisted" };
+const loadDelisted = () => render($("#delisted"), "/api/delisted", (rows) =>
+  table([["Stock"], ["What happened"], ["When"], ["Now"], ["Trades", "num"], ["Holders", "num"]],
+    rows.map((r) => `<tr><td>${stock(r.ticker, r.name)}</td>
+      <td><span class="chip">${esc(REASONS[r.reason_code] || r.status)}</span><div class="nm">${esc(r.reason)}${r.source_url ? ` <a href="${esc(r.source_url)}" target="_blank" rel="noopener">SEC filing</a>` : ""}</div></td>
+      <td class="nowrap">${date(r.delisted_date)}</td><td>${esc(r.successor_name || "—")}</td>
+      <td class="num">${r.trades}</td><td class="num">${r.holders}</td></tr>`)));
+loaders.popular = () => { loadDelisted(); return render($("#popular"), "/api/popular?limit=30", (rows) => {
   const max = Math.max(...rows.map((r) => r.holders));
   return table([["Stock"], ["Politicians"], ["Holders", "num"], [""], ["Avg days held", "num"], ["1y change", "num"]],
-    rows.map((r) => `<tr><td>${stock(r.ticker, r.name)}</td><td>${chips(r.politicians, 4)}</td>
+    rows.map((r) => `<tr><td>${stock(r.ticker, r.name, r)}</td><td>${chips(r.politicians, 4)}</td>
       <td class="num">${r.holders}</td><td><div class="bar"><i style="width:${(r.holders / max) * 100}%"></i></div></td>
       <td class="num">${r.avg_days_held ?? "—"}</td><td class="num">${pct(r.change_1y)}</td></tr>`));
-});
+}); };
 
 // (b) Movers
 const mvDir = segment("#mv-dir", () => loaders.movers());
@@ -274,7 +290,7 @@ function overview() {
 function tradeRows(rows) {
   if (!rows.length) return '<div class="empty">None in this window.</div>';
   return table([["Date"], ["Politician"], ["Stock"], ["Amount", "num"], ["Since", "num"]],
-    rows.map((t) => `<tr><td class="nowrap">${date(t.transaction_date)}</td><td>${esc(t.politician)}</td><td>${stock(t.ticker, t.name)}</td>
+    rows.map((t) => `<tr><td class="nowrap">${date(t.transaction_date)}</td><td>${esc(t.politician)}</td><td>${stock(t.ticker, t.name, t)}</td>
       <td class="num">${range(t.amount_min, t.amount_max)}</td><td class="num">${pct(t.roi_pct)}</td></tr>`));
 }
 function loadCommittee() {
@@ -286,7 +302,7 @@ function loadCommittee() {
     <p class="note">${c.members.map((m) => `<span class="chip ${m.is_leader || m.is_ranking ? "lead" : ""}">${esc(m.full_name)}${m.title ? " · " + esc(m.title) : ""}</span>`).join("")}</p>
     <div class="grid">
       <div><h2>Most held by members</h2>${c.held.length ? table([["Stock"], ["Holders", "num"], ["Who"]],
-        c.held.map((h) => `<tr><td>${stock(h.ticker, h.name)}</td><td class="num">${h.holders}</td><td>${chips(h.politicians, 3)}</td></tr>`)) : '<div class="empty">No open positions.</div>'}</div>
+        c.held.map((h) => `<tr><td>${stock(h.ticker, h.name, h)}</td><td class="num">${h.holders}</td><td>${chips(h.politicians, 3)}</td></tr>`)) : '<div class="empty">No open positions.</div>'}</div>
       <div><h2>Recent purchases</h2>${tradeRows(c.purchases)}</div>
       <div><h2>Recent sales</h2>${tradeRows(c.sales)}</div>
     </div>`);

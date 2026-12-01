@@ -6,7 +6,8 @@
 // - GET  /status             : container state and last run (public).
 //
 // Bindings: DB (D1). Vars: D1_ACCOUNT_ID, D1_DATABASE_ID.
-// Secrets: D1_API_TOKEN (Cloudflare API token with D1 edit, used by the container).
+// Secrets: D1_API_TOKEN (Cloudflare API token with D1 edit, used by the container),
+//          SEC_USER_AGENT (optional; contact for SEC EDGAR lookups of delisted stocks).
 
 import { DurableObject } from "cloudflare:workers";
 import { handleApi } from "./api.js";
@@ -57,6 +58,7 @@ export class PipelineJob extends DurableObject {
         D1_ACCOUNT_ID: this.env.D1_ACCOUNT_ID,
         D1_DATABASE_ID: this.env.D1_DATABASE_ID,
         D1_API_TOKEN: this.env.D1_API_TOKEN,
+        ...(this.env.SEC_USER_AGENT ? { SEC_USER_AGENT: this.env.SEC_USER_AGENT } : {}),
       },
     });
     await this.ctx.container.setInactivityTimeout(MAX_RUNTIME_MS);

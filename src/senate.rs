@@ -6,7 +6,7 @@ use crate::http::Http;
 use crate::model::{
     clean_ticker, normalise_tx_type, parse_amount_range, parse_us_date, Chamber, Trade,
 };
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use chrono::{Datelike, NaiveDate};
 use reqwest::cookie::CookieStore;
 use scraper::{Html, Selector};
@@ -103,12 +103,51 @@ impl<'a> Senate<'a> {
         Ok(out)
     }
 
-    pub fn fetch_report(&self, r: &Report) -> Result<Vec<Trade>> {
-        let html = self
-            .http
-            .get_text(&format!("{ROOT}/search/view/ptr/{}/", r.report_id))?;
-        Ok(parse_ptr_html(&html, r))
+    /// Fetch one PTR page. eFD sessions expire during long runs: the site then
+    /// answers 403, or redirects to the usage-agreement page. In both cases
+    /// accept the agreement again and retry once.
+    pub fn fetch_report(&mut self, r: &Report) -> Result<Vec<Trade>> {
+        let url = format!("{ROOT}/search/view/ptr/{}/", r.report_id);
+        for attempt in 0..2 {
+            match self.get_report_page(&url) {
+                Ok(Some(html)) => return Ok(parse_ptr_html(&html, r)),
+                Ok(None) | Err(_) if attempt == 0 => {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    *self = Senate::connect(self.http).context("renewing eFD session")?;
+                }
+                Ok(None) => bail!("eFD kept returning the usage-agreement page for {url}"),
+                Err(e) => {
+                    return Err(e.context("eFD refused the request even after renewing the session"))
+                }
+            }
+        }
+        unreachable!()
     }
+
+    /// Ok(None) when the session expired (403 or the agreement page came back).
+    fn get_report_page(&self, url: &str) -> Result<Option<String>> {
+        self.http.pause();
+        let resp = self
+            .http
+            .client
+            .get(url)
+            .header("Referer", format!("{ROOT}/search/"))
+            .send()?;
+        if resp.status().as_u16() == 403 {
+            return Ok(None);
+        }
+        let resp = resp.error_for_status()?;
+        let html = resp.text()?;
+        if is_agreement_page(&html) {
+            return Ok(None);
+        }
+        Ok(Some(html))
+    }
+}
+
+/// The usage-agreement page served when the session is not (or no longer) accepted.
+fn is_agreement_page(html: &str) -> bool {
+    html.contains("prohibition_agreement")
 }
 
 fn form_csrf(html: &str) -> Option<String> {
@@ -252,6 +291,14 @@ mod tests {
         assert_eq!(t[0].politician_name, "Tommy Tuberville");
         assert_eq!(t[1].ticker, None);
         assert_eq!(t[1].comment.as_deref(), Some("note"));
+    }
+
+    #[test]
+    fn agreement_page_detected() {
+        assert!(is_agreement_page(
+            r#"<input type="checkbox" name="prohibition_agreement" value="1">"#
+        ));
+        assert!(!is_agreement_page("<table><tbody></tbody></table>"));
     }
 
     #[test]

@@ -27,12 +27,14 @@ function parseJson(rows, ...cols) {
 async function popular(db, q) {
   const rows = await all(
     db,
-    `SELECT h.ticker, s.name, COUNT(DISTINCT COALESCE(h.bioguide_id, h.politician_name)) AS holders,
+    `SELECT h.ticker, COALESCE(s.name, ss.issuer_name, MAX(h.stock_name)) AS name,
+            COUNT(DISTINCT COALESCE(h.bioguide_id, h.politician_name)) AS holders,
             COUNT(*) AS open_positions, CAST(ROUND(AVG(h.days_held)) AS INTEGER) AS avg_days_held,
             json_group_array(DISTINCT h.politician_name) AS politicians,
-            lb.change_pct AS change_1y
+            lb.change_pct AS change_1y, ss.status AS stock_status, ss.reason AS stock_reason
      FROM holdings_detail h
      LEFT JOIN stocks s ON s.ticker = h.ticker
+     LEFT JOIN stock_status ss ON ss.ticker = h.ticker
      LEFT JOIN stock_price_lookbacks lb ON lb.ticker = h.ticker AND lb.period = '1y'
      WHERE h.is_open
      GROUP BY h.ticker
@@ -119,10 +121,12 @@ async function committee(db, code, q) {
     all(
       db,
       `SELECT h.ticker, s.name, COUNT(DISTINCT h.bioguide_id) AS holders,
-              json_group_array(DISTINCT h.politician_name) AS politicians
+              json_group_array(DISTINCT h.politician_name) AS politicians,
+              ss.status AS stock_status, ss.reason AS stock_reason
        FROM committee_memberships m
        JOIN holdings_detail h ON h.bioguide_id = m.bioguide_id AND h.is_open
        LEFT JOIN stocks s ON s.ticker = h.ticker
+       LEFT JOIN stock_status ss ON ss.ticker = h.ticker
        WHERE m.committee_code = ?
        GROUP BY h.ticker ORDER BY holders DESC, h.ticker LIMIT 20`,
       code,
@@ -131,7 +135,9 @@ async function committee(db, code, q) {
       db,
       `SELECT t.trade_id, t.transaction_type, t.transaction_date, t.disclosure_date, t.ticker,
               COALESCE(s.name, t.asset_name) AS name, ${NAME} AS politician,
-              t.amount_min, t.amount_max, r.roi_pct
+              t.amount_min, t.amount_max, r.roi_pct,
+              (SELECT status FROM stock_status ss WHERE ss.ticker = t.ticker) AS stock_status,
+              (SELECT reason FROM stock_status ss WHERE ss.ticker = t.ticker) AS stock_reason
        FROM committee_memberships m
        JOIN trades t ON t.bioguide_id = m.bioguide_id
        LEFT JOIN politicians p ON p.bioguide_id = t.bioguide_id
@@ -194,6 +200,7 @@ async function portfolio(db, q) {
      LEFT JOIN stocks s ON s.ticker = t.ticker
      LEFT JOIN stock_price_lookbacks m ON m.ticker = t.ticker AND m.period = '3m'
      WHERE t.transaction_type = 'P' AND t.disclosure_date >= date('now', '-180 days')
+       AND t.ticker NOT IN (SELECT ticker FROM stock_status WHERE status = 'delisted')
        AND ${WHO} IN (SELECT value FROM json_each(?))`,
     JSON.stringify(top.map((l) => l.id)),
   );
@@ -252,6 +259,19 @@ async function run(db, id, q) {
   return { ...r, steps, logs };
 }
 
+// Tickers with no price data and what EDGAR says happened to them.
+async function delisted(db) {
+  return all(
+    db,
+    `SELECT ss.ticker, COALESCE(s.name, ss.issuer_name) AS name, ss.status, ss.delisted_date, ss.reason_code,
+            ss.reason, ss.issuer_name, ss.successor_name, ss.source_url,
+            (SELECT COUNT(*) FROM trades t WHERE t.ticker = ss.ticker) AS trades,
+            (SELECT COUNT(DISTINCT h.politician_name) FROM holdings_detail h WHERE h.ticker = ss.ticker AND h.is_open) AS holders
+     FROM stock_status ss LEFT JOIN stocks s ON s.ticker = ss.ticker
+     ORDER BY ss.status = 'delisted' DESC, ss.delisted_date DESC`,
+  );
+}
+
 async function summary(db) {
   return db
     .prepare(
@@ -287,6 +307,7 @@ export async function handleApi(url, env) {
       );
     } else if (path === "portfolio") body = await portfolio(db, q);
     else if (path === "runs") body = await runs(db, q);
+    else if (path === "delisted") body = await delisted(db);
     else if (path.startsWith("runs/")) {
       body = await run(db, decodeURIComponent(path.slice("runs/".length)), q);
       if (!body) return Response.json({ error: "no runs yet" }, { status: 404 });

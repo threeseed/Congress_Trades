@@ -2,6 +2,7 @@
 
 mod committees;
 mod db;
+mod edgar;
 mod holdings;
 mod house;
 mod http;
@@ -40,6 +41,10 @@ struct Cli {
     /// Cloudflare API token with D1 edit permission.
     #[arg(long, env = "D1_API_TOKEN", global = true, hide_env_values = true)]
     d1_api_token: Option<String>,
+    /// User-Agent for SEC EDGAR with a contact email (SEC fair-access policy),
+    /// e.g. "Congress Trades you@example.com". Without it, delisting reasons are not looked up.
+    #[arg(long, env = "SEC_USER_AGENT", global = true)]
+    sec_user_agent: Option<String>,
     /// Delay between HTTP requests, in milliseconds.
     #[arg(long, default_value_t = 500, global = true)]
     delay_ms: u64,
@@ -135,7 +140,9 @@ fn main() -> Result<()> {
             to,
             print: false,
         } => tracked(&|db| run_senate(&http, Some(db), from, to.unwrap_or(today))),
-        Cmd::Stocks { tickers } => tracked(&|db| run_stocks(&http, db, tickers.clone())),
+        Cmd::Stocks { tickers } => {
+            tracked(&|db| run_stocks(&http, db, tickers.clone(), cli.sec_user_agent.as_deref()))
+        }
         Cmd::Holdings => tracked(&|db| run_holdings(db, today)),
         Cmd::Roi => tracked(&|db| run_roi(db)),
         Cmd::All { from_year } => tracked(&|db| {
@@ -165,7 +172,8 @@ fn main() -> Result<()> {
             let r = progress::guard(|| run_committees(&http, db, "link politicians"));
             attempt(db, "link politicians", r);
             progress::check_stop()?;
-            let r = progress::guard(|| run_stocks(&http, db, vec![]));
+            let r =
+                progress::guard(|| run_stocks(&http, db, vec![], cli.sec_user_agent.as_deref()));
             attempt(db, "stocks", r);
             progress::check_stop()?;
             let r = progress::guard(|| run_holdings(db, today));
@@ -303,7 +311,7 @@ fn run_senate(http: &Http, mut db: Option<&mut Db>, from: NaiveDate, to: NaiveDa
         }
         None => Default::default(),
     };
-    let s = senate::Senate::connect(http)?;
+    let mut s = senate::Senate::connect(http)?;
     let reports = s.search(from, to)?;
     let todo: Vec<_> = reports
         .iter()
@@ -401,15 +409,28 @@ fn link_politicians(db: &mut Db, pols: &[Politician]) -> Result<()> {
     Ok(())
 }
 
-fn run_stocks(http: &Http, db: &mut Db, tickers: Vec<String>) -> Result<()> {
-    let tickers = if tickers.is_empty() {
-        db.traded_tickers()?
-    } else {
+fn run_stocks(
+    http: &Http,
+    db: &mut Db,
+    tickers: Vec<String>,
+    sec_user_agent: Option<&str>,
+) -> Result<()> {
+    let explicit = !tickers.is_empty();
+    let tickers = if explicit {
         tickers
+    } else {
+        db.traded_tickers()?
     };
+    // Tickers known to be delisted are not requested from Yahoo every day.
+    let delisted = db.delisted_tickers()?;
+    let tickers: Vec<String> = tickers
+        .into_iter()
+        .filter(|t| explicit || !delisted.contains(t))
+        .collect();
     db.step("stocks", tickers.len() as u64 + 1);
     let last = db.last_price_dates()?;
     let (mut updated, mut failed, mut written) = (0, 0, 0);
+    let mut missing = Vec::new();
     for t in &tickers {
         progress::check_stop()?;
         let since = last.get(t).copied();
@@ -421,6 +442,7 @@ fn run_stocks(http: &Http, db: &mut Db, tickers: Vec<String>) -> Result<()> {
             Err(e) => {
                 db.log(Level::Warn, &format!("stock {t}: {e:#}"));
                 failed += 1;
+                missing.push(t.clone());
             }
         }
         db.tick(&format!(
@@ -432,6 +454,7 @@ fn run_stocks(http: &Http, db: &mut Db, tickers: Vec<String>) -> Result<()> {
             }
         ));
     }
+    explain_missing(http, db, &missing, sec_user_agent)?;
     // Upserts only write look-backs whose values changed.
     let priced = db.priced_tickers()?;
     let lookbacks = db.refresh_lookbacks(&priced)?;
@@ -440,6 +463,54 @@ fn run_stocks(http: &Http, db: &mut Db, tickers: Vec<String>) -> Result<()> {
     db.log(
         Level::Info,
         &format!("stocks: {updated} updated, {failed} failed; {written} price/detail rows, {lookbacks} look-back rows, {named} names written"),
+    );
+    Ok(())
+}
+
+/// Look up on SEC EDGAR why tickers have no price data (checked at most monthly).
+fn explain_missing(
+    http: &Http,
+    db: &mut Db,
+    missing: &[String],
+    sec_user_agent: Option<&str>,
+) -> Result<()> {
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let Some(ua) = sec_user_agent.filter(|u| u.contains('@')) else {
+        db.log(
+            Level::Warn,
+            &format!("{} tickers have no price data; set SEC_USER_AGENT (with a contact email) to look up why on SEC EDGAR", missing.len()),
+        );
+        return Ok(());
+    };
+    let todo = db.tickers_needing_status(missing, 30)?;
+    db.add_total(todo.len() as u64);
+    let edgar = edgar::Edgar::new(http, ua);
+    let mut found = 0;
+    for t in &todo {
+        progress::check_stop()?;
+        match progress::guard(|| edgar.explain(t)) {
+            Ok(d) => {
+                if d.status == "delisted" {
+                    found += 1;
+                }
+                db.log(Level::Info, &format!("stock {t}: {}", d.reason));
+                db.save_stock_status(t, &d)?;
+            }
+            Err(e) => db.log(
+                Level::Warn,
+                &format!("stock {t}: EDGAR lookup failed: {e:#}"),
+            ),
+        }
+        db.tick(&format!("{t} (SEC EDGAR)"));
+    }
+    db.log(
+        Level::Info,
+        &format!(
+            "edgar: {found}/{} missing tickers explained as delisted",
+            todo.len()
+        ),
     );
     Ok(())
 }
