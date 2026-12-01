@@ -44,7 +44,14 @@ export class PipelineJob extends DurableObject {
         .monitor()
         .then(() => ({ state: "succeeded" }))
         .catch((e) => ({ state: "failed", error: String(e) }))
-        .then((r) => this.ctx.storage.put("last", { cmd, startedAt, finishedAt: new Date().toISOString(), ...r })),
+        .then(async (r) => {
+          await this.ctx.storage.put("last", { cmd, startedAt, finishedAt: new Date().toISOString(), ...r });
+          // If the container died without recording an outcome, close the run in D1.
+          await this.env.DB.prepare(
+            `UPDATE pipeline_runs SET status = 'failed', finished_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+               error = COALESCE(error, ?) WHERE status = 'running' AND started_at >= ?`,
+          ).bind(`container stopped (${r.state}${r.error ? ": " + r.error : ""})`, startedAt.slice(0, 19) + "Z").run().catch(() => {});
+        }),
     );
     return Response.json({ started: cmd, startedAt }, { status: 202 });
   }

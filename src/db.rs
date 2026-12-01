@@ -7,6 +7,7 @@
 use crate::committees::Dataset;
 use crate::holdings::{Holding, HoldingTrade};
 use crate::model::Trade;
+use crate::progress::{self, Level, Run, Step};
 use crate::stocks::{self, DailyPrice, StockInfo};
 use crate::store::{self, multi_insert, Backend, Lit, Row};
 use anyhow::Result;
@@ -15,7 +16,8 @@ use std::collections::{HashMap, HashSet};
 
 pub const SCHEMA: &str = include_str!("../schema/schema.sql");
 
-pub struct Db(pub Backend);
+/// The backend plus the state of the current tracked run.
+pub struct Db(pub Backend, pub Run);
 
 /// (trade_id, chamber, politician name, state/district)
 pub type UnlinkedTrade = (i64, String, String, Option<String>);
@@ -52,6 +54,141 @@ pub fn split_sql(sql: &str) -> Vec<String> {
 }
 
 impl Db {
+    pub fn new(backend: Backend) -> Self {
+        Db(backend, Run::default())
+    }
+
+    // ----- run tracking -----
+
+    /// Start a tracked run (creates tables if needed, prunes old runs).
+    pub fn start_run(&mut self, command: &str) -> Result<i64> {
+        self.init()?;
+        let ts = progress::now();
+        let id = self
+            .0
+            .query(&format!(
+                "INSERT INTO pipeline_runs (command, status, started_at, updated_at) VALUES ({}, 'running', {}, {}) RETURNING run_id",
+                command.lit(),
+                ts.lit(),
+                ts.lit()
+            ))?
+            .first()
+            .and_then(|r| store::i(r, "run_id"))
+            .ok_or_else(|| anyhow::anyhow!("could not create run"))?;
+        let keep_from = id - progress::KEEP_RUNS;
+        self.0.exec(&[
+            format!("DELETE FROM pipeline_logs WHERE run_id <= {keep_from}"),
+            format!("DELETE FROM pipeline_steps WHERE run_id <= {keep_from}"),
+            format!("DELETE FROM pipeline_runs WHERE run_id <= {keep_from}"),
+        ])?;
+        self.1 = Run {
+            id: Some(id),
+            ..Run::default()
+        };
+        self.log(Level::Info, &format!("run {id} started: {command}"));
+        Ok(id)
+    }
+
+    /// Begin a step with a known (or initial) total of work items.
+    pub fn step(&mut self, name: &str, total: u64) {
+        self.end_step("done");
+        self.1.steps_started += 1;
+        self.1.step = Some(Step {
+            name: name.to_string(),
+            position: self.1.steps_started,
+            done: 0,
+            total,
+            detail: String::new(),
+            status: "running",
+            started_at: progress::now(),
+            finished_at: None,
+        });
+        self.flush(true);
+    }
+
+    /// Mark the current step finished.
+    pub fn end_step(&mut self, status: &'static str) {
+        if let Some(s) = self.1.step.as_mut() {
+            if s.status == "running" {
+                s.status = status;
+                if status == "done" {
+                    s.done = s.done.max(s.total);
+                    s.total = s.total.max(s.done);
+                }
+                s.finished_at = Some(progress::now());
+                self.flush(true);
+            }
+        }
+    }
+
+    pub fn add_total(&mut self, n: u64) {
+        if let Some(s) = self.1.step.as_mut() {
+            s.total += n;
+        }
+        self.flush(false);
+    }
+
+    /// One work item done, with a short description of what is in progress.
+    pub fn tick(&mut self, detail: &str) {
+        if let Some(s) = self.1.step.as_mut() {
+            s.done += 1;
+            s.detail = detail.chars().take(200).collect();
+        }
+        self.flush(false);
+    }
+
+    /// Log to stderr and (for tracked runs) to the database.
+    pub fn log(&mut self, level: Level, msg: &str) {
+        eprintln!("{msg}");
+        self.1.push_log(level, msg);
+        self.flush(false);
+    }
+
+    /// Persist buffered progress/logs; failures here never stop the pipeline.
+    pub fn flush(&mut self, force: bool) {
+        if self.1.id.is_none() || !(force || self.1.should_flush()) {
+            return;
+        }
+        let st = self.1.flush_statements();
+        if let Err(e) = self.0.exec(&st) {
+            eprintln!("warning: could not save progress: {e:#}");
+        }
+    }
+
+    pub fn finish_run(&mut self, result: &Result<()>) {
+        let Some(id) = self.1.id else { return };
+        match result {
+            Ok(()) => {
+                self.end_step("done");
+                self.log(
+                    Level::Info,
+                    &format!("run {id} finished ({} errors logged)", self.1.errors),
+                );
+            }
+            Err(e) => {
+                self.end_step("failed");
+                self.log(Level::Error, &format!("run {id} failed: {e:#}"));
+            }
+        }
+        self.flush(true);
+        let (status, err) = match result {
+            Ok(()) => ("succeeded", None),
+            Err(e) => ("failed", Some(format!("{e:#}"))),
+        };
+        let ts = progress::now();
+        if let Err(e) = self.0.exec(&[format!(
+            "UPDATE pipeline_runs SET status = {}, finished_at = {}, updated_at = {}, error = {} WHERE run_id = {}",
+            status.lit(),
+            ts.lit(),
+            ts.lit(),
+            err.lit(),
+            id
+        )]) {
+            eprintln!("warning: could not save run status: {e:#}");
+        }
+        self.1.id = None;
+    }
+
     pub fn init(&mut self) -> Result<()> {
         self.0.exec(&split_sql(SCHEMA))?;
         Ok(())
@@ -467,7 +604,7 @@ mod tests {
     use crate::model::Chamber;
 
     fn db() -> Db {
-        let mut d = Db(Backend::Sqlite(
+        let mut d = Db::new(Backend::Sqlite(
             rusqlite::Connection::open_in_memory().unwrap(),
         ));
         d.init().unwrap();
@@ -691,6 +828,56 @@ mod tests {
         assert_eq!(d.save_committees(&data).unwrap(), 0);
         data.memberships[0].committee_code = "HSAS".into();
         assert_eq!(d.save_committees(&data).unwrap(), 2); // one insert, one delete
+    }
+
+    #[test]
+    fn run_tracking() {
+        let mut d = db();
+        let id = d.start_run("all").unwrap();
+        d.step("house", 2);
+        d.tick("2024: doc 1");
+        d.log(Level::Error, "house 2: boom");
+        d.add_total(1);
+        d.tick("2024: doc 2");
+        d.step("stocks", 5); // ends "house" as done
+        d.tick("AAPL");
+        d.finish_run(&Ok(()));
+        let run = one(
+            &mut d,
+            &format!("SELECT * FROM pipeline_runs WHERE run_id = {id}"),
+        );
+        assert_eq!(run["status"], "succeeded");
+        assert_eq!(run["errors"], 1);
+        let steps =
+            d.0.query("SELECT step, done, total, status FROM pipeline_steps ORDER BY position")
+                .unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(
+            (steps[0]["done"].as_i64(), steps[0]["total"].as_i64()),
+            (Some(3), Some(3))
+        );
+        assert_eq!(steps[1]["status"], "done");
+        let logs =
+            d.0.query("SELECT level, step, message FROM pipeline_logs ORDER BY log_id")
+                .unwrap();
+        assert!(logs
+            .iter()
+            .any(|l| l["level"] == "error" && l["step"] == "house"));
+        assert!(logs.last().unwrap()["message"]
+            .as_str()
+            .unwrap()
+            .contains("finished"));
+
+        let id2 = d.start_run("roi").unwrap();
+        d.finish_run(&Err(anyhow::anyhow!("network down")));
+        let run = one(
+            &mut d,
+            &format!("SELECT status, error FROM pipeline_runs WHERE run_id = {id2}"),
+        );
+        assert_eq!(
+            (run["status"].as_str(), run["error"].as_str()),
+            (Some("failed"), Some("network down"))
+        );
     }
 
     #[test]

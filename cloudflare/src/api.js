@@ -223,6 +223,33 @@ async function portfolio(db, q) {
   return { leaders: top, picks: picks.map((p) => ({ ...p, weight: total > 0 ? Math.max(p.score, 0) / total : 0 })) };
 }
 
+// Pipeline runs: recent runs, and one run's steps and logs (incremental via ?after=<log_id>).
+// A run whose heartbeat is older than 10 minutes while "running" is reported as stalled.
+const RUN_COLS = `run_id, command, started_at, updated_at, finished_at, current_step, errors, error,
+  CASE WHEN status = 'running' AND updated_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-10 minutes')
+       THEN 'stalled' ELSE status END AS status`;
+
+async function runs(db, q) {
+  return all(db, `SELECT ${RUN_COLS} FROM pipeline_runs ORDER BY run_id DESC LIMIT ?`, intParam(q.get("limit"), 20, 1, 50));
+}
+
+async function run(db, id, q) {
+  const r = id === "latest"
+    ? await db.prepare(`SELECT ${RUN_COLS} FROM pipeline_runs ORDER BY run_id DESC LIMIT 1`).first()
+    : await db.prepare(`SELECT ${RUN_COLS} FROM pipeline_runs WHERE run_id = ?`).bind(intParam(id, 0, 0, 1e12)).first();
+  if (!r) return null;
+  const level = q.get("level") || null;
+  const [steps, logs] = await Promise.all([
+    all(db, `SELECT step, position, done, total, detail, status, started_at, finished_at
+             FROM pipeline_steps WHERE run_id = ? ORDER BY position`, r.run_id),
+    all(db, `SELECT log_id, ts, level, step, message FROM pipeline_logs
+             WHERE run_id = ?1 AND log_id > ?2 AND (?3 IS NULL OR level = ?3)
+             ORDER BY log_id LIMIT ?4`,
+      r.run_id, intParam(q.get("after"), 0, 0, 1e12), level, intParam(q.get("limit"), 500, 1, 2000)),
+  ]);
+  return { ...r, steps, logs };
+}
+
 async function summary(db) {
   return db
     .prepare(
@@ -257,8 +284,15 @@ export async function handleApi(url, env) {
         intParam(q.get("limit"), 50, 1, 200),
       );
     } else if (path === "portfolio") body = await portfolio(db, q);
+    else if (path === "runs") body = await runs(db, q);
+    else if (path.startsWith("runs/")) {
+      body = await run(db, decodeURIComponent(path.slice("runs/".length)), q);
+      if (!body) return Response.json({ error: "no runs yet" }, { status: 404 });
+      return Response.json(body, { headers: { "Cache-Control": "no-store" } });
+    }
     else return Response.json({ error: "not found" }, { status: 404 });
-    return Response.json(body, { headers: { "Cache-Control": "public, max-age=300" } });
+    const cache = path === "runs" ? "no-store" : "public, max-age=300";
+    return Response.json(body, { headers: { "Cache-Control": cache } });
   } catch (e) {
     console.error(e);
     return Response.json({ error: "query failed" }, { status: 500 });

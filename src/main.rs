@@ -6,6 +6,7 @@ mod holdings;
 mod house;
 mod http;
 mod model;
+mod progress;
 mod senate;
 mod stocks;
 mod store;
@@ -17,6 +18,7 @@ use committees::Politician;
 use db::Db;
 use http::Http;
 use model::Trade;
+use progress::Level;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -92,7 +94,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let http = Http::new(cli.delay_ms)?;
     let db = || -> Result<Db> {
-        Ok(Db(
+        Ok(Db::new(
             match (&cli.d1_account_id, &cli.d1_database_id, &cli.d1_api_token) {
                 (Some(a), Some(d), Some(t)) => store::Backend::d1(a, d, t)?,
                 _ => store::Backend::sqlite(&cli.sqlite)?,
@@ -100,41 +102,81 @@ fn main() -> Result<()> {
         ))
     };
     let today = Local::now().date_naive();
+    let command = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
+    // Commands that write to the database are tracked as runs (progress + logs).
+    let tracked = |f: &dyn Fn(&mut Db) -> Result<()>| -> Result<()> {
+        let mut db = db()?;
+        db.start_run(&command)?;
+        let result = f(&mut db);
+        db.finish_run(&result);
+        result
+    };
     match cli.cmd {
         Cmd::InitDb => db()?.init(),
-        Cmd::Committees => run_committees(&http, &mut db()?),
+        Cmd::Committees => tracked(&|db| run_committees(&http, db, "committees")),
         Cmd::House {
             from_year,
             to_year,
-            print,
-        } => {
-            let mut db = if print { None } else { Some(db()?) };
-            run_house(
-                &http,
-                db.as_mut(),
-                from_year,
-                to_year.unwrap_or(today.year()),
-            )
-        }
-        Cmd::Senate { from, to, print } => {
-            let mut db = if print { None } else { Some(db()?) };
-            run_senate(&http, db.as_mut(), from, to.unwrap_or(today))
-        }
-        Cmd::Stocks { tickers } => run_stocks(&http, &mut db()?, tickers),
-        Cmd::Holdings => run_holdings(&mut db()?, today),
-        Cmd::Roi => run_roi(&mut db()?),
-        Cmd::All { from_year } => {
-            let mut db = db()?;
-            db.init()?;
-            run_committees(&http, &mut db)?;
-            run_house(&http, Some(&mut db), from_year, today.year())?;
+            print: true,
+        } => run_house(&http, None, from_year, to_year.unwrap_or(today.year())),
+        Cmd::House {
+            from_year,
+            to_year,
+            print: false,
+        } => tracked(&|db| run_house(&http, Some(db), from_year, to_year.unwrap_or(today.year()))),
+        Cmd::Senate {
+            from,
+            to,
+            print: true,
+        } => run_senate(&http, None, from, to.unwrap_or(today)),
+        Cmd::Senate {
+            from,
+            to,
+            print: false,
+        } => tracked(&|db| run_senate(&http, Some(db), from, to.unwrap_or(today))),
+        Cmd::Stocks { tickers } => tracked(&|db| run_stocks(&http, db, tickers.clone())),
+        Cmd::Holdings => tracked(&|db| run_holdings(db, today)),
+        Cmd::Roi => tracked(&|db| run_roi(db)),
+        Cmd::All { from_year } => tracked(&|db| {
+            // Each step runs even if an earlier one failed; the run reports all failures.
             let from = NaiveDate::from_ymd_opt(from_year, 1, 1).unwrap_or(today);
-            run_senate(&http, Some(&mut db), from, today)?;
-            run_committees(&http, &mut db)?;
-            run_stocks(&http, &mut db, vec![])?;
-            run_holdings(&mut db, today)?;
-            run_roi(&mut db)
-        }
+            let mut failed = Vec::new();
+            let mut attempt = |db: &mut Db, name: &str, r: Result<()>| {
+                if let Err(e) = r {
+                    db.end_step("failed");
+                    db.log(Level::Error, &format!("{name} failed: {e:#}"));
+                    failed.push(name.to_string());
+                }
+            };
+            let r = run_committees(&http, db, "committees");
+            attempt(db, "committees", r);
+            let r = run_house(&http, Some(db), from_year, today.year());
+            attempt(db, "house", r);
+            let r = run_senate(&http, Some(db), from, today);
+            attempt(db, "senate", r);
+            let r = run_committees(&http, db, "link politicians");
+            attempt(db, "link politicians", r);
+            let r = run_stocks(&http, db, vec![]);
+            attempt(db, "stocks", r);
+            let r = run_holdings(db, today);
+            attempt(db, "holdings", r);
+            let r = run_roi(db);
+            attempt(db, "roi", r);
+            db.end_step("done"); // the last step succeeded unless `attempt` marked it failed
+            if failed.is_empty() {
+                Ok(())
+            } else {
+                anyhow::bail!("{} step(s) failed: {}", failed.len(), failed.join(", "))
+            }
+        }),
+    }
+}
+
+/// Log to the tracked run when there is one, else just stderr.
+fn note(db: &mut Option<&mut Db>, level: Level, msg: &str) {
+    match db.as_deref_mut() {
+        Some(d) => d.log(level, msg),
+        None => eprintln!("{msg}"),
     }
 }
 
@@ -165,14 +207,22 @@ fn emit(db: Option<&mut Db>, trades: &[Trade]) -> Result<()> {
 
 fn run_house(http: &Http, mut db: Option<&mut Db>, from: i32, to: i32) -> Result<()> {
     let known = match db.as_deref_mut() {
-        Some(db) => db.known_filings("house")?,
+        Some(db) => {
+            db.step("house", 0);
+            db.known_filings("house")?
+        }
         None => Default::default(),
     };
+    let (mut loaded, mut trades_found, mut failed) = (0, 0, 0);
     for year in from..=to {
         let index = match house::fetch_index(http, year) {
             Ok(i) => i,
             Err(e) => {
-                eprintln!("house {year}: index unavailable: {e:#}");
+                note(
+                    &mut db,
+                    Level::Warn,
+                    &format!("house {year}: index unavailable: {e:#}"),
+                );
                 continue;
             }
         };
@@ -180,20 +230,49 @@ fn run_house(http: &Http, mut db: Option<&mut Db>, from: i32, to: i32) -> Result
             .iter()
             .filter(|e| !known.contains(&e.doc_id))
             .collect();
-        eprintln!("house {year}: {} PTRs, {} new", index.len(), todo.len());
+        if let Some(d) = db.as_deref_mut() {
+            d.add_total(todo.len() as u64);
+        }
+        note(
+            &mut db,
+            Level::Info,
+            &format!("house {year}: {} PTRs, {} new", index.len(), todo.len()),
+        );
         for entry in todo {
             match house::fetch_filing(http, entry) {
-                Ok(trades) => emit(db.as_deref_mut(), &trades)?,
-                Err(e) => eprintln!("house {}: {e:#}", entry.doc_id),
+                Ok(trades) => {
+                    trades_found += trades.len();
+                    loaded += 1;
+                    emit(db.as_deref_mut(), &trades)?;
+                }
+                Err(e) => {
+                    failed += 1;
+                    note(
+                        &mut db,
+                        Level::Error,
+                        &format!("house {} ({}): {e:#}", entry.doc_id, entry.name),
+                    );
+                }
+            }
+            if let Some(d) = db.as_deref_mut() {
+                d.tick(&format!("{year} · {} · {}", entry.name, entry.doc_id));
             }
         }
     }
+    note(
+        &mut db,
+        Level::Info,
+        &format!("house: {loaded} filings loaded ({trades_found} trades), {failed} failed"),
+    );
     Ok(())
 }
 
 fn run_senate(http: &Http, mut db: Option<&mut Db>, from: NaiveDate, to: NaiveDate) -> Result<()> {
     let known = match db.as_deref_mut() {
-        Some(db) => db.known_filings("senate")?,
+        Some(db) => {
+            db.step("senate", 0);
+            db.known_filings("senate")?
+        }
         None => Default::default(),
     };
     let s = senate::Senate::connect(http)?;
@@ -202,30 +281,66 @@ fn run_senate(http: &Http, mut db: Option<&mut Db>, from: NaiveDate, to: NaiveDa
         .iter()
         .filter(|r| !known.contains(&r.report_id))
         .collect();
-    eprintln!(
-        "senate: {} electronic PTRs, {} new",
-        reports.len(),
-        todo.len()
+    if let Some(d) = db.as_deref_mut() {
+        d.add_total(todo.len() as u64);
+    }
+    note(
+        &mut db,
+        Level::Info,
+        &format!(
+            "senate: {} electronic PTRs, {} new",
+            reports.len(),
+            todo.len()
+        ),
     );
+    let (mut trades_found, mut failed) = (0, 0);
     for r in todo {
         match s.fetch_report(r) {
-            Ok(trades) => emit(db.as_deref_mut(), &trades)?,
-            Err(e) => eprintln!("senate {}: {e:#}", r.report_id),
+            Ok(trades) => {
+                trades_found += trades.len();
+                emit(db.as_deref_mut(), &trades)?;
+            }
+            Err(e) => {
+                failed += 1;
+                note(
+                    &mut db,
+                    Level::Error,
+                    &format!(
+                        "senate {} ({} {}): {e:#}",
+                        r.report_id, r.first_name, r.last_name
+                    ),
+                );
+            }
+        }
+        if let Some(d) = db.as_deref_mut() {
+            let when = r.date_received.map(|d| d.to_string()).unwrap_or_default();
+            d.tick(&format!("{when} · {} {}", r.first_name, r.last_name));
         }
     }
+    note(
+        &mut db,
+        Level::Info,
+        &format!("senate: {trades_found} trades loaded, {failed} reports failed"),
+    );
     Ok(())
 }
 
-fn run_committees(http: &Http, db: &mut Db) -> Result<()> {
+fn run_committees(http: &Http, db: &mut Db, step: &str) -> Result<()> {
+    db.step(step, 2);
+    db.tick("downloading legislators and committees");
     let data = committees::fetch(http)?;
     let written = db.save_committees(&data)?;
     let leaders = data.memberships.iter().filter(|m| m.is_leader).count();
-    eprintln!(
-        "committees: {} politicians, {} committees, {} memberships ({leaders} chairs); {written} rows written",
-        data.politicians.len(),
-        data.committees.len(),
-        data.memberships.len()
+    db.log(
+        Level::Info,
+        &format!(
+            "committees: {} politicians, {} committees, {} memberships ({leaders} chairs); {written} rows written",
+            data.politicians.len(),
+            data.committees.len(),
+            data.memberships.len()
+        ),
     );
+    db.tick("linking trades to politicians");
     link_politicians(db, &data.politicians)
 }
 
@@ -239,10 +354,13 @@ fn link_politicians(db: &mut Db, pols: &[Politician]) -> Result<()> {
         })
         .collect();
     db.link_trades(&links)?;
-    eprintln!(
-        "linked {}/{} trades to current legislators",
-        links.len(),
-        unlinked.len()
+    db.log(
+        Level::Info,
+        &format!(
+            "linked {}/{} trades to current legislators",
+            links.len(),
+            unlinked.len()
+        ),
     );
     Ok(())
 }
@@ -253,45 +371,65 @@ fn run_stocks(http: &Http, db: &mut Db, tickers: Vec<String>) -> Result<()> {
     } else {
         tickers
     };
+    db.step("stocks", tickers.len() as u64 + 1);
     let last = db.last_price_dates()?;
-    let (mut updated, mut failed, mut written) = (Vec::new(), 0, 0);
+    let (mut updated, mut failed, mut written) = (0, 0, 0);
     for t in &tickers {
         let since = last.get(t).copied();
         match stocks::fetch(http, t, since) {
             Ok((info, prices)) => {
                 written += db.save_stock(&info, &prices, since)?;
-                updated.push(t.clone());
+                updated += 1;
             }
             Err(e) => {
-                eprintln!("stock {t}: {e:#}");
+                db.log(Level::Warn, &format!("stock {t}: {e:#}"));
                 failed += 1;
             }
         }
+        db.tick(&format!(
+            "{t} ({})",
+            if since.is_some() {
+                "new days"
+            } else {
+                "10-year history"
+            }
+        ));
     }
     // Upserts only write look-backs whose values changed.
     let priced = db.priced_tickers()?;
     let lookbacks = db.refresh_lookbacks(&priced)?;
     let named = db.backfill_stock_names()?;
-    eprintln!(
-        "stocks: {} updated, {failed} failed; {written} price/detail rows, {lookbacks} look-back rows, {named} names written",
-        updated.len()
+    db.tick("look-back snapshots");
+    db.log(
+        Level::Info,
+        &format!("stocks: {updated} updated, {failed} failed; {written} price/detail rows, {lookbacks} look-back rows, {named} names written"),
     );
     Ok(())
 }
 
 fn run_holdings(db: &mut Db, today: NaiveDate) -> Result<()> {
+    db.step("holdings", 1);
     let h = holdings::compute(db.holding_trades()?, today);
     let written = db.save_holdings(&h)?;
     let open = h.iter().filter(|x| x.is_open).count();
-    eprintln!(
-        "holdings: {} periods ({open} still open); {written} rows written",
-        h.len()
+    db.tick("holding periods");
+    db.log(
+        Level::Info,
+        &format!(
+            "holdings: {} periods ({open} still open); {written} rows written",
+            h.len()
+        ),
     );
     Ok(())
 }
 
 fn run_roi(db: &mut Db) -> Result<()> {
+    db.step("roi", 1);
     let n = db.record_entry_prices()?;
-    eprintln!("roi: entry prices recorded for {n} new trades");
+    db.tick("entry prices");
+    db.log(
+        Level::Info,
+        &format!("roi: entry prices recorded for {n} new trades"),
+    );
     Ok(())
 }

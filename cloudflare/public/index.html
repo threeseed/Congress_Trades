@@ -56,6 +56,24 @@ td.nowrap { white-space: nowrap; }
 .error { color: var(--down); }
 .clickable { cursor: pointer; } .clickable:hover td { background: var(--chip); }
 .disclaimer { font-size: 12px; color: var(--muted); border-left: 3px solid var(--border); padding-left: 10px; }
+.badge { display: inline-block; border-radius: 999px; padding: 2px 10px; font-size: 12px; font-weight: 600; }
+.badge.running { background: var(--accent); color: #fff; }
+.badge.succeeded { background: var(--up); color: #fff; }
+.badge.failed, .badge.stalled { background: var(--down); color: #fff; }
+.steps { display: grid; gap: 10px; margin: 12px 0; }
+.step { display: grid; grid-template-columns: minmax(110px, 160px) 1fr minmax(90px, auto); gap: 10px; align-items: center; }
+.step .bar { height: 10px; }
+.step .bar > i { transition: width .4s; }
+.step.done .bar > i { background: var(--up); }
+.step.failed .bar > i { background: var(--down); }
+.step .detail { grid-column: 2 / 4; color: var(--muted); font-size: 12px; margin-top: -6px; overflow-wrap: anywhere; }
+.overall { height: 14px; margin: 6px 0 2px; }
+.logs { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; height: 420px; overflow: auto;
+        font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; padding: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.logs .warn { color: #b26a00; } .logs .error { color: var(--down); padding: 0; } .logs .ts { color: var(--muted); }
+@media (prefers-color-scheme: dark) { .logs .warn { color: #f0b35a; } }
+@media (max-width: 560px) { .step { grid-template-columns: 1fr auto; row-gap: 4px; } .step > span:last-of-type { grid-row: 1; grid-column: 2; }
+  .step .bar { grid-row: 2; grid-column: 1 / 3; } .step .detail { grid-column: 1 / 3; margin-top: 0; } }
 </style>
 </head>
 <body>
@@ -68,6 +86,7 @@ td.nowrap { white-space: nowrap; }
     <button role="tab" data-tab="committees">Committees</button>
     <button role="tab" data-tab="leaderboard">Leaderboard</button>
     <button role="tab" data-tab="portfolio">Recommended portfolio</button>
+    <button role="tab" data-tab="status">Status</button>
   </nav>
 </header>
 <main>
@@ -128,6 +147,25 @@ td.nowrap { white-space: nowrap; }
         scored by their track record, how recently they bought, and 3-month price momentum. Stocks down more than 20% over 3 months are excluded.</p>
       <div id="portfolio"></div>
       <p class="disclaimer">Built mechanically from public disclosures, which lag trades by up to 45 days. Past returns do not predict future returns. Not investment advice.</p>
+    </div>
+  </section>
+  <section id="tab-status" hidden>
+    <div class="card">
+      <div class="controls" style="justify-content: space-between">
+        <h2 style="margin:0">Pipeline status</h2>
+        <select id="st-run" aria-label="Run"></select>
+      </div>
+      <div id="st-run-info"></div>
+    </div>
+    <div class="card">
+      <div class="controls" style="justify-content: space-between">
+        <h2 style="margin:0">Logs</h2>
+        <div class="controls" style="margin:0">
+          <div class="seg" id="st-level"><button data-v="" aria-pressed="true">All</button><button data-v="warn">Warnings</button><button data-v="error">Errors</button></div>
+          <label class="nm"><input type="checkbox" id="st-follow" checked> Follow</label>
+        </div>
+      </div>
+      <div class="logs" id="st-logs" aria-live="polite"></div>
     </div>
   </section>
 </main>
@@ -269,6 +307,91 @@ loaders.portfolio = () => render($("#portfolio"), "/api/portfolio", (d) => {
         <td><div class="bar"><i style="width:${p.weight * 100}%"></i></div></td><td>${chips(p.backers, 3)}</td>
         <td>${date(p.last_bought)}</td><td class="num">${pct(p.momentum_3m)}</td></tr>`));
 });
+
+// Status: run progress and logs
+const ALL_STEPS = ["committees", "house", "senate", "link politicians", "stocks", "holdings", "roi"];
+const st = { runId: null, lastLog: 0, timer: null, level: "" };
+const ago = (iso) => {
+  if (!iso) return "—";
+  const s = Math.max(0, (Date.now() - Date.parse(iso)) / 1000);
+  return s < 60 ? `${Math.round(s)}s ago` : s < 3600 ? `${Math.round(s / 60)}m ago` : s < 86400 ? `${(s / 3600).toFixed(1)}h ago` : `${Math.round(s / 86400)}d ago`;
+};
+const dur = (a, b) => {
+  if (!a) return "—";
+  const s = Math.max(0, ((b ? Date.parse(b) : Date.now()) - Date.parse(a)) / 1000);
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+  return h ? `${h}h ${m}m` : m ? `${m}m ${Math.round(s % 60)}s` : `${Math.round(s)}s`;
+};
+const localTime = (iso) => iso ? new Date(iso).toLocaleString() : "—";
+const stLevel = segment("#st-level", () => { st.lastLog = 0; $("#st-logs").textContent = ""; refreshStatus(); });
+
+function eta(step) {
+  if (step.status !== "running" || !step.done || !step.total || step.done >= step.total) return "";
+  const rate = step.done / ((Date.now() - Date.parse(step.started_at)) / 1000);
+  const left = (step.total - step.done) / rate;
+  return left < 60 ? " · <1m left" : left < 3600 ? ` · ~${Math.round(left / 60)}m left` : ` · ~${(left / 3600).toFixed(1)}h left`;
+}
+function renderRun(r) {
+  const expected = /(^| )all( |$)/.test(r.command) ? ALL_STEPS : r.steps.map((s) => s.step);
+  const byName = new Map(r.steps.map((s) => [s.step, s]));
+  const frac = (s) => !s ? 0 : s.status === "done" ? 1 : s.total ? Math.min(s.done / s.total, 1) : 0;
+  const overall = expected.length ? expected.reduce((a, n) => a + frac(byName.get(n)), 0) / expected.length : 0;
+  const pctAll = r.status === "succeeded" ? 100 : overall * 100;
+  const steps = expected.map((n) => {
+    const s = byName.get(n);
+    if (!s) return `<div class="step"><span class="nm">${esc(n)}</span><div class="bar"><i style="width:0"></i></div><span class="nm num">waiting</span></div>`;
+    const p = frac(s) * 100;
+    const count = s.total ? `${s.done.toLocaleString()} / ${s.total.toLocaleString()}` : s.done.toLocaleString();
+    return `<div class="step ${esc(s.status)}"><span>${esc(n)}</span><div class="bar"><i style="width:${p}%"></i></div>
+      <span class="num">${s.status === "done" ? "done" : s.status === "failed" ? "failed" : Math.floor(p) + "%"}</span>
+      <div class="detail">${count}${s.status === "running" && s.detail ? " · " + esc(s.detail) : ""}${eta(s)} · ${s.status === "running" ? "running for " + dur(s.started_at) : "took " + dur(s.started_at, s.finished_at)}</div></div>`;
+  }).join("");
+  $("#st-run-info").innerHTML = `
+    <div class="stats" style="margin-top:12px">
+      <div class="stat"><b><span class="badge ${esc(r.status)}">${esc(r.status)}</span></b><span>run #${r.run_id} · <code>${esc(r.command)}</code></span></div>
+      <div class="stat"><b>${dur(r.started_at, r.finished_at)}</b><span>started ${esc(localTime(r.started_at))}</span></div>
+      <div class="stat"><b>${ago(r.updated_at)}</b><span>last update</span></div>
+      <div class="stat"><b class="${r.errors ? "down" : ""}">${r.errors}</b><span>errors logged</span></div>
+    </div>
+    ${r.error ? `<p class="error">${esc(r.error)}</p>` : ""}
+    ${r.status === "stalled" ? `<p class="error">No progress reported for over 10 minutes; the container may have stopped.</p>` : ""}
+    <div class="nm">Overall ${Math.floor(pctAll)}%</div>
+    <div class="bar overall"><i style="width:${pctAll}%"></i></div>
+    <div class="steps">${steps}</div>`;
+}
+function appendLogs(logs) {
+  const box = $("#st-logs");
+  box.querySelector(".placeholder")?.remove();
+  box.insertAdjacentHTML("beforeend", logs.map((l) =>
+    `<div class="${esc(l.level)}"><span class="ts">${esc(new Date(l.ts).toLocaleTimeString())}</span> ${l.step ? `[${esc(l.step)}] ` : ""}${esc(l.message)}</div>`).join(""));
+  if (logs.length) st.lastLog = logs[logs.length - 1].log_id;
+  if (!box.children.length) box.innerHTML = '<div class="nm placeholder">No log lines.</div>';
+  if ($("#st-follow").checked) box.scrollTop = box.scrollHeight;
+}
+async function refreshStatus() {
+  clearTimeout(st.timer);
+  try {
+    const id = st.runId ?? "latest";
+    const r = await api(`/api/runs/${id}?after=${st.lastLog}&level=${stLevel()}`);
+    if (st.runId == null) st.runId = r.run_id;
+    if (st.lastLog === 0) $("#st-logs").textContent = "";
+    renderRun(r);
+    appendLogs(r.logs);
+    if (r.status === "running" && !document.querySelector("#tab-status").hidden) st.timer = setTimeout(refreshStatus, 5000);
+  } catch (e) {
+    $("#st-run-info").innerHTML = `<div class="empty">${e.message === "no runs yet" ? "No pipeline runs yet. The first run starts with the daily schedule or a manual /run." : "Could not load: " + esc(e.message)}</div>`;
+  }
+}
+loaders.status = async () => {
+  try {
+    const runs = await api("/api/runs");
+    $("#st-run").innerHTML = runs.map((r) => `<option value="${r.run_id}">#${r.run_id} · ${esc(r.command)} · ${esc(r.status)} · ${esc(localTime(r.started_at))}</option>`).join("");
+    st.runId = runs[0]?.run_id ?? null;
+  } catch { /* shown by refreshStatus */ }
+  refreshStatus();
+};
+$("#st-run").addEventListener("change", (e) => { st.runId = Number(e.target.value); st.lastLog = 0; $("#st-logs").textContent = ""; refreshStatus(); });
+document.querySelector("nav").addEventListener("click", (e) => { if (e.target.closest("button")?.dataset.tab === "status" && loaded.status) refreshStatus(); });
 
 // Summary line
 api("/api/summary").then((s) => {
