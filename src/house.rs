@@ -262,9 +262,11 @@ mod tests {
     #[test]
     fn multibyte_words_do_not_panic() {
         // "€12" and "–ab" are 4 bytes long but start with a 3-byte character.
-        assert_eq!(asset_name_from("€12 Café Holdings"), Some("12 Café Holdings".into()));
+        assert_eq!(
+            asset_name_from("€12 Café Holdings"),
+            Some("12 Café Holdings".into())
+        );
         assert_eq!(asset_name_from("SP –ab Foo"), Some("ab Foo".into()));
         assert_eq!(asset_name_from("CA11 SP Apple"), Some("Apple".into()));
     }
-
 }

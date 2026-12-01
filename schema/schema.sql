@@ -203,3 +203,19 @@ CREATE TABLE IF NOT EXISTS pipeline_logs (
     message  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS pipeline_logs_run_idx ON pipeline_logs (run_id, log_id);
+
+-- Every filing the pipeline has processed, so re-runs fetch each one only once.
+-- Filings with no stock trades are recorded as 'empty'; failures are retried
+-- on later runs until they have failed 3 times.
+CREATE TABLE IF NOT EXISTS filings (
+    chamber          TEXT NOT NULL,
+    filing_id        TEXT NOT NULL,
+    filing_year      INTEGER,
+    politician_name  TEXT,
+    status           TEXT NOT NULL,               -- loaded | empty | failed
+    trades           INTEGER NOT NULL DEFAULT 0,
+    attempts         INTEGER NOT NULL DEFAULT 1,
+    last_error       TEXT,
+    processed_at     TEXT NOT NULL,
+    PRIMARY KEY (chamber, filing_id)
+) WITHOUT ROWID;

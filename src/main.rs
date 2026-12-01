@@ -225,7 +225,7 @@ fn run_house(http: &Http, mut db: Option<&mut Db>, from: i32, to: i32) -> Result
         }
         None => Default::default(),
     };
-    let (mut loaded, mut trades_found, mut failed) = (0, 0, 0);
+    let (mut loaded, mut empty, mut trades_found, mut failed) = (0, 0, 0, 0);
     for year in from..=to {
         let index = match house::fetch_index(http, year) {
             Ok(i) => i,
@@ -252,11 +252,16 @@ fn run_house(http: &Http, mut db: Option<&mut Db>, from: i32, to: i32) -> Result
         );
         for entry in todo {
             progress::check_stop()?;
-            match progress::guard(|| house::fetch_filing(http, entry)) {
+            let outcome = match progress::guard(|| house::fetch_filing(http, entry)) {
                 Ok(trades) => {
                     trades_found += trades.len();
-                    loaded += 1;
+                    if trades.is_empty() {
+                        empty += 1;
+                    } else {
+                        loaded += 1;
+                    }
                     emit(db.as_deref_mut(), &trades)?;
+                    Ok(trades.len())
                 }
                 Err(e) => {
                     failed += 1;
@@ -265,7 +270,17 @@ fn run_house(http: &Http, mut db: Option<&mut Db>, from: i32, to: i32) -> Result
                         Level::Error,
                         &format!("house {} ({}): {e:#}", entry.doc_id, entry.name),
                     );
+                    Err(format!("{e:#}"))
                 }
+            };
+            if let Some(d) = db.as_deref_mut() {
+                d.record_filing(
+                    "house",
+                    &entry.doc_id,
+                    Some(entry.year),
+                    &entry.name,
+                    outcome,
+                )?;
             }
             if let Some(d) = db.as_deref_mut() {
                 d.tick(&format!("{year} · {} · {}", entry.name, entry.doc_id));
@@ -275,7 +290,7 @@ fn run_house(http: &Http, mut db: Option<&mut Db>, from: i32, to: i32) -> Result
     note(
         &mut db,
         Level::Info,
-        &format!("house: {loaded} filings loaded ({trades_found} trades), {failed} failed"),
+        &format!("house: {loaded} filings loaded ({trades_found} trades), {empty} with no stock trades, {failed} failed"),
     );
     Ok(())
 }
@@ -309,10 +324,11 @@ fn run_senate(http: &Http, mut db: Option<&mut Db>, from: NaiveDate, to: NaiveDa
     let (mut trades_found, mut failed) = (0, 0);
     for r in todo {
         progress::check_stop()?;
-        match progress::guard(|| s.fetch_report(r)) {
+        let outcome = match progress::guard(|| s.fetch_report(r)) {
             Ok(trades) => {
                 trades_found += trades.len();
                 emit(db.as_deref_mut(), &trades)?;
+                Ok(trades.len())
             }
             Err(e) => {
                 failed += 1;
@@ -324,7 +340,13 @@ fn run_senate(http: &Http, mut db: Option<&mut Db>, from: NaiveDate, to: NaiveDa
                         r.report_id, r.first_name, r.last_name
                     ),
                 );
+                Err(format!("{e:#}"))
             }
+        };
+        if let Some(d) = db.as_deref_mut() {
+            let name = format!("{} {}", r.first_name, r.last_name);
+            let year = r.date_received.map(|d| chrono::Datelike::year(&d));
+            d.record_filing("senate", &r.report_id, year, &name, outcome)?;
         }
         if let Some(d) = db.as_deref_mut() {
             let when = r.date_received.map(|d| d.to_string()).unwrap_or_default();

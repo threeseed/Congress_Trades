@@ -19,6 +19,9 @@ pub const SCHEMA: &str = include_str!("../schema/schema.sql");
 /// The backend plus the state of the current tracked run.
 pub struct Db(pub Backend, pub Run);
 
+/// A filing that fails this many times is skipped on later runs.
+pub const MAX_FILING_ATTEMPTS: i64 = 3;
+
 /// (trade_id, chamber, politician name, state/district)
 pub type UnlinkedTrade = (i64, String, String, Option<String>);
 
@@ -194,16 +197,53 @@ impl Db {
         Ok(())
     }
 
+    /// Filings that need no further processing: recorded as loaded or empty,
+    /// failed too often, or (for data loaded before filings were tracked)
+    /// already having trades.
     pub fn known_filings(&mut self, chamber: &str) -> Result<HashSet<String>> {
         Ok(self
             .0
             .query(&format!(
-                "SELECT DISTINCT filing_id FROM trades WHERE chamber = {}",
-                chamber.lit()
+                "SELECT filing_id FROM filings WHERE chamber = {c}
+                   AND (status IN ('loaded', 'empty') OR attempts >= {max})
+                 UNION SELECT DISTINCT filing_id FROM trades WHERE chamber = {c}",
+                c = chamber.lit(),
+                max = MAX_FILING_ATTEMPTS
             ))?
             .iter()
             .filter_map(|r| store::s(r, "filing_id"))
             .collect())
+    }
+
+    /// Record the outcome of processing one filing (one row write).
+    pub fn record_filing(
+        &mut self,
+        chamber: &str,
+        filing_id: &str,
+        year: Option<i32>,
+        name: &str,
+        outcome: std::result::Result<usize, String>,
+    ) -> Result<()> {
+        let (status, trades, error) = match &outcome {
+            Ok(0) => ("empty", 0, None),
+            Ok(n) => ("loaded", *n as i64, None),
+            Err(e) => ("failed", 0, Some(e.chars().take(500).collect::<String>())),
+        };
+        self.0.exec(&[format!(
+            "INSERT INTO filings (chamber, filing_id, filing_year, politician_name, status, trades, attempts, last_error, processed_at)
+             VALUES ({},{},{},{},{},{},1,{},{})
+             ON CONFLICT (chamber, filing_id) DO UPDATE SET status = excluded.status, trades = excluded.trades,
+               attempts = filings.attempts + 1, last_error = excluded.last_error, processed_at = excluded.processed_at",
+            chamber.lit(),
+            filing_id.lit(),
+            year.lit(),
+            name.lit(),
+            status.lit(),
+            trades.lit(),
+            error.lit(),
+            progress::now().lit()
+        )])?;
+        Ok(())
     }
 
     /// Insert trades; rows already loaded are skipped without writing.
@@ -878,6 +918,26 @@ mod tests {
             (run["status"].as_str(), run["error"].as_str()),
             (Some("failed"), Some("network down"))
         );
+    }
+
+    #[test]
+    fn filings_are_processed_once() {
+        let mut d = db();
+        d.record_filing("house", "A", Some(2020), "X", Ok(2))
+            .unwrap();
+        d.record_filing("house", "B", Some(2020), "X", Ok(0))
+            .unwrap();
+        d.record_filing("house", "C", Some(2020), "X", Err("timeout".into()))
+            .unwrap();
+        let known = d.known_filings("house").unwrap();
+        assert!(known.contains("A") && known.contains("B"));
+        assert!(!known.contains("C")); // failed once: retried next run
+        d.record_filing("house", "C", Some(2020), "X", Err("timeout".into()))
+            .unwrap();
+        d.record_filing("house", "C", Some(2020), "X", Err("timeout".into()))
+            .unwrap();
+        assert!(d.known_filings("house").unwrap().contains("C")); // gave up after 3
+        assert!(d.known_filings("senate").unwrap().is_empty());
     }
 
     #[test]
