@@ -46,7 +46,7 @@ D1 bills per row written, so every step writes only what changed:
 - **ROI and days held:** these change every day, so they are computed in views (`trade_returns`, `holdings_detail`) from stored entry prices and the latest close, not rewritten.
 - **Look-backs:** the 25 period snapshots per ticker are upserted only when their values change (in practice once per trading day).
 
-Each step logs how many rows it wrote. In `all`, a failing step (e.g. a source site being down) is logged and the remaining steps still run; the run is then marked failed with the list of failed steps. Re-running a step with no new data writes 0 rows.
+Each step logs how many rows it wrote. If the container is stopped (platform restart, redeploy), the pipeline finishes the item it is on, saves its progress and records the run as *interrupted*; the Worker then resumes it automatically, up to 3 times, and the resumed run skips work already saved. The Worker keeps its Durable Object awake with a one-minute alarm while the container runs, since Cloudflare otherwise shuts an idle object and its container down. In `all`, a failing step (e.g. a source site being down) is logged and the remaining steps still run; the run is then marked failed with the list of failed steps. Re-running a step with no new data writes 0 rows.
 
 ## Deploy to Cloudflare
 
@@ -54,22 +54,22 @@ Each step logs how many rows it wrote. In `all`, a failing step (e.g. a source s
 D1_API_TOKEN=... ./deploy.sh --run-now
 ```
 
-`deploy.sh` (via `cloudflare/d1.sh`) creates the D1 database `congress-trades` on the first deploy and applies the schema. It then builds the Docker image, deploys the Worker plus a Cloudflare Container (`cloudflare/`), stores `D1_API_TOKEN` and a generated `RUN_TOKEN` as secrets, and with `--run-now` starts the first full run. The **initial deploy** (no pipeline run recorded in D1 yet) automatically starts a full run, which you can follow on the Status tab; `--run-now` starts one on later deploys too. The pipeline then runs `all` daily at 06:17 UTC.
+`deploy.sh` (via `cloudflare/d1.sh`) creates the D1 database `congress-trades` on the first deploy and applies the schema. It then builds the Docker image, deploys the Worker plus a Cloudflare Container (`cloudflare/`), stores `D1_API_TOKEN` as a secret, and with `--run-now` starts the first full run. The **initial deploy** (no pipeline run recorded in D1 yet) automatically starts a full run, which you can follow on the Status tab; `--run-now` starts one on later deploys too. The pipeline then runs `all` daily at 06:17 UTC.
 
 The UI reads D1 through the Worker's `DB` binding. The pipeline container writes through the D1 HTTP API, which is why it needs `D1_API_TOKEN`: a Cloudflare API token with **D1: Edit**.
 
 Requirements: Docker running, Node.js 18+, `jq`, and a Cloudflare account on the Workers Paid plan (Containers). Wrangler uses `CLOUDFLARE_API_TOKEN` if set, otherwise a browser login.
 
-Manual control (with the printed `RUN_TOKEN`):
+Manual control (public, no authentication; only one run at a time, and a manual start is refused with HTTP 429 within 10 minutes of the previous run):
 
 ```sh
-curl -X POST -H "Authorization: Bearer $RUN_TOKEN" "https://congress-trades.<subdomain>.workers.dev/run?cmd=stocks"
-curl -H "Authorization: Bearer $RUN_TOKEN" "https://congress-trades.<subdomain>.workers.dev/status"
+curl -X POST "https://congress-trades.<subdomain>.workers.dev/run?cmd=stocks"
+curl "https://congress-trades.<subdomain>.workers.dev/status"
 ```
 
 ### Deploy from GitHub Actions
 
-`.github/workflows/deploy-cloudflare.yml` does the same on every push to `main` that touches the code, or on demand (Actions → Deploy to Cloudflare → Run workflow, optionally ticking *run_now*). Like `deploy.sh`, it starts a full run on the initial deploy; if no `RUN_TOKEN` secret exists it generates one for that run (add your own to use `/run` and `/status`). The URL is printed in the log and in the run summary.
+`.github/workflows/deploy-cloudflare.yml` does the same on every push to `main` that touches the code, or on demand (Actions → Deploy to Cloudflare → Run workflow, optionally ticking *run_now*). Like `deploy.sh`, it starts a full run on the initial deploy. The URL is printed in the log and in the run summary.
 
 Repository secrets (Settings → Secrets and variables → Actions):
 
@@ -78,7 +78,6 @@ Repository secrets (Settings → Secrets and variables → Actions):
 | `CLOUDFLARE_API_TOKEN` | Required. Token from the "Edit Cloudflare Workers" template, plus Containers: Edit and D1: Edit |
 | `CLOUDFLARE_ACCOUNT_ID` | Recommended. Your Cloudflare account id |
 | `D1_API_TOKEN` | Optional. A narrower token with only D1: Edit for the pipeline container; `CLOUDFLARE_API_TOKEN` is used if unset |
-| `RUN_TOKEN` | Optional. Enables the `/run` and `/status` endpoints and the *run_now* option |
 
 ## Browsing UI
 

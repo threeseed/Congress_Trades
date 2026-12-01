@@ -92,6 +92,7 @@ enum Cmd {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    progress::install_signal_handler();
     let http = Http::new(cli.delay_ms)?;
     let db = || -> Result<Db> {
         Ok(Db::new(
@@ -143,25 +144,36 @@ fn main() -> Result<()> {
             let mut failed = Vec::new();
             let mut attempt = |db: &mut Db, name: &str, r: Result<()>| {
                 if let Err(e) = r {
-                    db.end_step("failed");
+                    db.end_step(if progress::stopping() {
+                        "interrupted"
+                    } else {
+                        "failed"
+                    });
                     db.log(Level::Error, &format!("{name} failed: {e:#}"));
                     failed.push(name.to_string());
                 }
             };
             let r = run_committees(&http, db, "committees");
             attempt(db, "committees", r);
+            progress::check_stop()?;
             let r = run_house(&http, Some(db), from_year, today.year());
             attempt(db, "house", r);
+            progress::check_stop()?;
             let r = run_senate(&http, Some(db), from, today);
             attempt(db, "senate", r);
+            progress::check_stop()?;
             let r = run_committees(&http, db, "link politicians");
             attempt(db, "link politicians", r);
+            progress::check_stop()?;
             let r = run_stocks(&http, db, vec![]);
             attempt(db, "stocks", r);
+            progress::check_stop()?;
             let r = run_holdings(db, today);
             attempt(db, "holdings", r);
+            progress::check_stop()?;
             let r = run_roi(db);
             attempt(db, "roi", r);
+            progress::check_stop()?;
             db.end_step("done"); // the last step succeeded unless `attempt` marked it failed
             if failed.is_empty() {
                 Ok(())
@@ -239,6 +251,7 @@ fn run_house(http: &Http, mut db: Option<&mut Db>, from: i32, to: i32) -> Result
             &format!("house {year}: {} PTRs, {} new", index.len(), todo.len()),
         );
         for entry in todo {
+            progress::check_stop()?;
             match house::fetch_filing(http, entry) {
                 Ok(trades) => {
                     trades_found += trades.len();
@@ -295,6 +308,7 @@ fn run_senate(http: &Http, mut db: Option<&mut Db>, from: NaiveDate, to: NaiveDa
     );
     let (mut trades_found, mut failed) = (0, 0);
     for r in todo {
+        progress::check_stop()?;
         match s.fetch_report(r) {
             Ok(trades) => {
                 trades_found += trades.len();
@@ -375,6 +389,7 @@ fn run_stocks(http: &Http, db: &mut Db, tickers: Vec<String>) -> Result<()> {
     let last = db.last_price_dates()?;
     let (mut updated, mut failed, mut written) = (0, 0, 0);
     for t in &tickers {
+        progress::check_stop()?;
         let since = last.get(t).copied();
         match stocks::fetch(http, t, since) {
             Ok((info, prices)) => {

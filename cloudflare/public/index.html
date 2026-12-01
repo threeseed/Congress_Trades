@@ -60,6 +60,8 @@ td.nowrap { white-space: nowrap; }
 .badge.running { background: var(--accent); color: #fff; }
 .badge.succeeded { background: var(--up); color: #fff; }
 .badge.failed, .badge.stalled { background: var(--down); color: #fff; }
+.badge.interrupted { background: #b26a00; color: #fff; }
+.step.interrupted .bar > i { background: #b26a00; }
 .steps { display: grid; gap: 10px; margin: 12px 0; }
 .step { display: grid; grid-template-columns: minmax(110px, 160px) 1fr minmax(90px, auto); gap: 10px; align-items: center; }
 .step .bar { height: 10px; }
@@ -343,7 +345,7 @@ function renderRun(r) {
     const p = frac(s) * 100;
     const count = s.total ? `${s.done.toLocaleString()} / ${s.total.toLocaleString()}` : s.done.toLocaleString();
     return `<div class="step ${esc(s.status)}"><span>${esc(n)}</span><div class="bar"><i style="width:${p}%"></i></div>
-      <span class="num">${s.status === "done" ? "done" : s.status === "failed" ? "failed" : Math.floor(p) + "%"}</span>
+      <span class="num">${s.status === "done" ? "done" : s.status === "running" ? Math.floor(p) + "%" : esc(s.status)}</span>
       <div class="detail">${count}${s.status === "running" && s.detail ? " · " + esc(s.detail) : ""}${eta(s)} · ${s.status === "running" ? "running for " + dur(s.started_at) : "took " + dur(s.started_at, s.finished_at)}</div></div>`;
   }).join("");
   $("#st-run-info").innerHTML = `
@@ -355,6 +357,7 @@ function renderRun(r) {
     </div>
     ${r.error ? `<p class="error">${esc(r.error)}</p>` : ""}
     ${r.status === "stalled" ? `<p class="error">No progress reported for over 10 minutes; the container may have stopped.</p>` : ""}
+    ${r.status === "interrupted" ? `<p class="nm">This run was stopped before finishing. It is resumed automatically (up to 3 times); the resumed run skips work already saved.</p>` : ""}
     <div class="nm">Overall ${Math.floor(pctAll)}%</div>
     <div class="bar overall"><i style="width:${pctAll}%"></i></div>
     <div class="steps">${steps}</div>`;

@@ -1,18 +1,27 @@
 // Cloudflare Worker that runs the Congress Trades pipeline in a Container.
 //
 // - Cron trigger: runs `congress_trades all` daily.
-// - POST /run?cmd=<command>  (Authorization: Bearer <RUN_TOKEN>): run one step now.
+// - POST /run?cmd=<command>  : start a run now (public; one at a time, 10-minute cooldown).
 // - GET  /api/*               : public read-only JSON for the browsing UI (public/).
-// - GET  /status             (Authorization: Bearer <RUN_TOKEN>): last run status.
+// - GET  /status             : container state and last run (public).
 //
 // Bindings: DB (D1). Vars: D1_ACCOUNT_ID, D1_DATABASE_ID.
-// Secrets: D1_API_TOKEN (Cloudflare API token with D1 edit, used by the container), RUN_TOKEN.
+// Secrets: D1_API_TOKEN (Cloudflare API token with D1 edit, used by the container).
 
 import { DurableObject } from "cloudflare:workers";
 import { handleApi } from "./api.js";
 
 const COMMANDS = ["all", "init-db", "committees", "house", "senate", "stocks", "holdings", "roi"];
 const MAX_RUNTIME_MS = 6 * 60 * 60 * 1000;
+// A Durable Object that is not handling anything is shut down by Cloudflare, and
+// its container gets SIGTERM (then SIGKILL 15 minutes later). An alarm loop keeps
+// the object awake for as long as the container runs.
+const KEEPALIVE_MS = 60 * 1000;
+// Interrupted runs (container killed, platform restart, redeploy) are resumed.
+// Every step skips work already saved, so a resumed run continues where it stopped.
+const MAX_RESUMES = 3;
+// Minimum gap after the last run before the public /run starts another.
+const RUN_COOLDOWN_MS = 10 * 60 * 1000;
 
 export class PipelineJob extends DurableObject {
   async fetch(request) {
@@ -27,7 +36,18 @@ export class PipelineJob extends DurableObject {
     if (this.ctx.container.running) {
       return Response.json({ error: "a run is already in progress" }, { status: 409 });
     }
-    const startedAt = new Date().toISOString();
+    // /run is public: allow a manual start only after a cooldown since the last run.
+    const prev = await this.ctx.storage.get("last");
+    const since = prev ? Date.now() - Date.parse(prev.finishedAt ?? prev.startedAt) : Infinity;
+    if (url.searchParams.get("source") !== "cron" && since < RUN_COOLDOWN_MS) {
+      const wait = Math.ceil((RUN_COOLDOWN_MS - since) / 60000);
+      return Response.json({ error: `a run finished recently; try again in ${wait} min` }, { status: 429 });
+    }
+    const last = await this.launch(cmd, 0);
+    return Response.json({ started: cmd, startedAt: last.startedAt }, { status: 202 });
+  }
+
+  async launch(cmd, resumes) {
     this.ctx.container.start({
       entrypoint: ["/usr/local/bin/congress_trades", cmd],
       enableInternet: true,
@@ -38,22 +58,56 @@ export class PipelineJob extends DurableObject {
       },
     });
     await this.ctx.container.setInactivityTimeout(MAX_RUNTIME_MS);
-    await this.ctx.storage.put("last", { cmd, startedAt, state: "running" });
+    const last = { cmd, startedAt: new Date().toISOString(), state: "running", resumes };
+    await this.ctx.storage.put("last", last);
+    await this.ctx.storage.setAlarm(Date.now() + KEEPALIVE_MS);
+    // Record the outcome as soon as the container exits (the alarm loop is the backstop).
     this.ctx.waitUntil(
-      this.ctx.container
-        .monitor()
-        .then(() => ({ state: "succeeded" }))
-        .catch((e) => ({ state: "failed", error: String(e) }))
-        .then(async (r) => {
-          await this.ctx.storage.put("last", { cmd, startedAt, finishedAt: new Date().toISOString(), ...r });
-          // If the container died without recording an outcome, close the run in D1.
-          await this.env.DB.prepare(
-            `UPDATE pipeline_runs SET status = 'failed', finished_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'),
-               error = COALESCE(error, ?) WHERE status = 'running' AND started_at >= ?`,
-          ).bind(`container stopped (${r.state}${r.error ? ": " + r.error : ""})`, startedAt.slice(0, 19) + "Z").run().catch(() => {});
-        }),
+      this.ctx.container.monitor().then(
+        () => this.onStopped(null),
+        (e) => this.onStopped(String(e)),
+      ),
     );
-    return Response.json({ started: cmd, startedAt }, { status: 202 });
+    return last;
+  }
+
+  // Keep-alive loop: re-arm while the container runs; handle its exit otherwise.
+  async alarm() {
+    if (this.ctx.container.running) {
+      const started = Date.parse((await this.ctx.storage.get("last"))?.startedAt ?? 0);
+      if (Date.now() - started > MAX_RUNTIME_MS) {
+        this.ctx.container.signal(15); // SIGTERM: the pipeline saves progress and exits
+      }
+      await this.ctx.storage.setAlarm(Date.now() + KEEPALIVE_MS);
+      return;
+    }
+    await this.onStopped("container exited");
+  }
+
+  async onStopped(error) {
+    const last = await this.ctx.storage.get("last");
+    if (!last || last.state !== "running" || this.ctx.container.running) return;
+    const finishedAt = new Date().toISOString();
+    await this.ctx.storage.put("last", { ...last, state: error ? "failed" : "succeeded", error, finishedAt });
+    await this.ctx.storage.deleteAlarm();
+
+    // The pipeline records its own outcome in D1. A run still marked "running", or
+    // one the pipeline recorded as interrupted, did not finish: close it and resume.
+    const since = last.startedAt.slice(0, 19) + "Z";
+    const run = await this.env.DB.prepare(
+      `SELECT run_id, status, error FROM pipeline_runs WHERE started_at >= ? ORDER BY run_id DESC LIMIT 1`,
+    ).bind(since).first().catch(() => null);
+    const died = run?.status === "running";
+    const interrupted = died || (run?.status === "failed" && /^interrupted/.test(run.error ?? ""));
+    if (died) {
+      await this.env.DB.prepare(
+        `UPDATE pipeline_runs SET status = 'failed', finished_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+           error = ? WHERE run_id = ?`,
+      ).bind(`interrupted: container stopped${error ? " (" + error + ")" : ""}`, run.run_id).run().catch(() => {});
+    }
+    if (interrupted && last.resumes < MAX_RESUMES) {
+      await this.launch(last.cmd, last.resumes + 1);
+    }
   }
 }
 
@@ -61,14 +115,9 @@ function job(env) {
   return env.JOB.get(env.JOB.idFromName("pipeline"));
 }
 
-function authorised(request, env) {
-  const token = env.RUN_TOKEN;
-  return token && request.headers.get("Authorization") === `Bearer ${token}`;
-}
-
 export default {
   async scheduled(_event, env, ctx) {
-    ctx.waitUntil(job(env).fetch("https://job/run?cmd=all", { method: "POST" }));
+    ctx.waitUntil(job(env).fetch("https://job/run?cmd=all&source=cron", { method: "POST" }));
   },
 
   async fetch(request, env) {
@@ -79,9 +128,6 @@ export default {
     if (url.pathname !== "/run" && url.pathname !== "/status") {
       return env.ASSETS.fetch(request);
     }
-    if (!authorised(request, env)) {
-      return new Response("unauthorised", { status: 401 });
-    }
     if (url.pathname === "/status" && request.method === "GET") {
       return job(env).fetch("https://job/status");
     }
@@ -90,7 +136,7 @@ export default {
       if (!COMMANDS.includes(cmd)) {
         return Response.json({ error: `unknown command; use one of ${COMMANDS.join(", ")}` }, { status: 400 });
       }
-      return job(env).fetch(`https://job/run?cmd=${cmd}`, { method: "POST" });
+      return job(env).fetch(`https://job/run?cmd=${encodeURIComponent(cmd)}`, { method: "POST" });
     }
     return new Response("not found", { status: 404 });
   },
