@@ -22,11 +22,15 @@ pub struct Db(pub Backend, pub Run);
 /// A filing that fails this many times is skipped on later runs.
 pub const MAX_FILING_ATTEMPTS: i64 = 3;
 
-const MIGRATIONS: &[&str] = &[
-    "ALTER TABLE holding_periods ADD COLUMN ticker TEXT",
-    "ALTER TABLE holding_periods ADD COLUMN bioguide_id TEXT",
-    "ALTER TABLE holding_periods ADD COLUMN politician_name TEXT",
-];
+/// Column additions, one per line (shared with cloudflare/d1.sh).
+pub const MIGRATIONS: &str = include_str!("../schema/migrations.sql");
+
+fn migrations() -> impl Iterator<Item = &'static str> {
+    MIGRATIONS
+        .lines()
+        .map(|l| l.trim().trim_end_matches(';'))
+        .filter(|l| !l.is_empty() && !l.starts_with("--"))
+}
 /// Errors from the network or the source site (403s, timeouts, outages) are
 /// always retried; only filings that fail to parse are given up on.
 const TRANSIENT_ERROR_SQL: &str =
@@ -271,7 +275,7 @@ impl Db {
         // "ADD COLUMN IF NOT EXISTS", so run each on its own and ignore
         // "duplicate column" (already added) and "no such table" (new database:
         // the CREATE TABLE below already has the column).
-        for m in MIGRATIONS {
+        for m in migrations() {
             if let Err(e) = self.0.exec(&[m.to_string()]) {
                 let msg = format!("{e:#}");
                 if !msg.contains("duplicate column") && !msg.contains("no such table") {
@@ -1421,6 +1425,26 @@ mod tests {
             one(&mut d, "SELECT COUNT(*) AS n FROM agg_common_trade_members")["n"],
             3
         );
+    }
+
+    #[test]
+    fn upgrades_a_database_created_before_the_holding_columns() {
+        // The old holding_periods layout, plus data, then init (migrations + schema).
+        let mut d = Db::new(Backend::Sqlite(
+            rusqlite::Connection::open_in_memory().unwrap(),
+        ));
+        d.0.exec(&[
+            "CREATE TABLE holding_periods (holding_key TEXT PRIMARY KEY, purchase_trade_id INTEGER, sale_trade_id INTEGER,
+               purchase_date TEXT, sale_date TEXT, is_open INTEGER NOT NULL) WITHOUT ROWID"
+                .into(),
+            "INSERT INTO holding_periods VALUES ('1:', 1, NULL, '2024-01-01', NULL, 1)".into(),
+        ])
+        .unwrap();
+        d.init().unwrap();
+        d.init().unwrap();
+        assert_eq!(migrations().count(), 3);
+        let r = one(&mut d, "SELECT ticker, is_open FROM holdings_detail");
+        assert_eq!(r["is_open"], 1);
     }
 
     #[test]
