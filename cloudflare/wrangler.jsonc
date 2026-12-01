@@ -1,0 +1,22 @@
+{
+  // Runs the Congress Trades pipeline in a Cloudflare Container on a daily cron.
+  "name": "congress-trades",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "containers": [
+    {
+      "class_name": "PipelineJob",
+      "image": "../Dockerfile",
+      "image_build_context": "..",
+      "instance_type": "standard-1",
+      "max_instances": 1
+    }
+  ],
+  "durable_objects": {
+    "bindings": [{ "name": "JOB", "class_name": "PipelineJob" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["PipelineJob"] }],
+  // Daily at 06:17 UTC.
+  "triggers": { "crons": ["17 6 * * *"] },
+  "observability": { "enabled": true }
+}

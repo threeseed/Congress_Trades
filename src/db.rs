@@ -9,6 +9,7 @@ use anyhow::Result;
 use chrono::NaiveDate;
 use postgres::{Client, NoTls};
 use std::collections::HashSet;
+use std::sync::Arc;
 
 pub const SCHEMA: &str = include_str!("../schema/schema.sql");
 
@@ -20,8 +21,22 @@ pub type UnlinkedTrade = (i64, String, String, Option<String>);
 pub type RoiInput = (i64, String, NaiveDate, Option<char>);
 
 impl Db {
+    /// Connect with TLS (verified against the Mozilla root store) unless the
+    /// URL says `sslmode=disable`.
     pub fn connect(url: &str) -> Result<Self> {
-        Ok(Self(Client::connect(url, NoTls)?))
+        if url.contains("sslmode=disable") {
+            return Ok(Self(Client::connect(url, NoTls)?));
+        }
+        let roots =
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let tls = tokio_postgres_rustls::MakeRustlsConnect::new(config);
+        Ok(Self(Client::connect(url, tls)?))
     }
 
     pub fn init(&mut self) -> Result<()> {

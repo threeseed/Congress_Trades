@@ -36,6 +36,25 @@ congress_trades all --from-year 2014          # everything above, in order
 
 `house` and `senate` take `--print` to write JSON lines to stdout instead of the database. `--delay-ms` (default 500) throttles HTTP requests. Re-running any command is safe; it is suitable for a daily cron job.
 
+## Deploy to Cloudflare
+
+```sh
+DATABASE_URL=postgres://user:pass@host/db ./deploy.sh --run-now
+```
+
+`deploy.sh` builds the Docker image, deploys a Worker plus a Cloudflare Container (`cloudflare/`), stores `DATABASE_URL` and a generated `RUN_TOKEN` as secrets, and (with `--run-now`) starts the first full run. The pipeline then runs `all` daily at 06:17 UTC.
+
+Requirements: Docker running, Node.js 18+, a Cloudflare account on the Workers Paid plan (Containers), and a PostgreSQL database reachable from the internet, such as Neon or Supabase (Cloudflare does not host PostgreSQL). Set `CLOUDFLARE_API_TOKEN` for non-interactive use; otherwise wrangler opens a browser login.
+
+Database connections use TLS verified against the Mozilla root store; add `?sslmode=disable` to the URL for a local database without TLS.
+
+Manual control (with the printed `RUN_TOKEN`):
+
+```sh
+curl -X POST -H "Authorization: Bearer $RUN_TOKEN" "https://congress-trades.<subdomain>.workers.dev/run?cmd=stocks"
+curl -H "Authorization: Bearer $RUN_TOKEN" "https://congress-trades.<subdomain>.workers.dev/status"
+```
+
 ## Schema (`schema/schema.sql`)
 
 | Table / view | Contents |
