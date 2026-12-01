@@ -106,7 +106,12 @@ CREATE TABLE IF NOT EXISTS holding_periods (
     sale_trade_id      INTEGER,
     purchase_date      TEXT,
     sale_date          TEXT,
-    is_open            INTEGER NOT NULL           -- not sold yet: days held runs to today
+    is_open            INTEGER NOT NULL,          -- not sold yet: days held runs to today
+    -- Copied from the trades so holdings can be filtered by stock or politician
+    -- through an index (added to older databases by migrations in db.rs).
+    ticker             TEXT,
+    bioguide_id        TEXT,
+    politician_name    TEXT
 ) WITHOUT ROWID;
 
 -- ROI of each trade from the disclosure-date close to the latest close.
@@ -155,23 +160,19 @@ JOIN committees c ON c.code = m.committee_code;
 -- Holding periods with politician, stock and days held (open positions count to today).
 DROP VIEW IF EXISTS holdings_detail;
 CREATE VIEW holdings_detail AS
-SELECT h.*,
+SELECT h.holding_key, h.purchase_trade_id, h.sale_trade_id, h.purchase_date, h.sale_date, h.is_open,
+       h.ticker, h.bioguide_id, h.politician_name,
        -- Open positions count to today, or to the delisting date if the stock was delisted.
        CAST(julianday(CASE WHEN h.is_open
                            THEN COALESCE((SELECT x.delisted_date FROM stock_status x
-                                          WHERE x.ticker = COALESCE(b.ticker, s.ticker) AND x.status = 'delisted'
+                                          WHERE x.ticker = h.ticker AND x.status = 'delisted'
                                             AND x.delisted_date >= h.purchase_date), date('now'))
                            ELSE h.sale_date END)
             - julianday(h.purchase_date) AS INTEGER)  AS days_held,
-       COALESCE(b.politician_name, s.politician_name) AS politician_name,
-       COALESCE(b.bioguide_id, s.bioguide_id)         AS bioguide_id,
-       COALESCE(b.owner, s.owner)                     AS owner,
-       COALESCE(b.ticker, s.ticker)                   AS ticker,
-       st.name                                        AS stock_name
+       (SELECT t.owner FROM trades t WHERE t.trade_id = COALESCE(h.purchase_trade_id, h.sale_trade_id)) AS owner,
+       st.name AS stock_name
 FROM holding_periods h
-LEFT JOIN trades b ON b.trade_id = h.purchase_trade_id
-LEFT JOIN trades s ON s.trade_id = h.sale_trade_id
-LEFT JOIN stocks st ON st.ticker = COALESCE(b.ticker, s.ticker);
+LEFT JOIN stocks st ON st.ticker = h.ticker;
 
 -- Pipeline runs, per-step progress and logs (shown on the UI's Status tab).
 CREATE TABLE IF NOT EXISTS pipeline_runs (
@@ -238,3 +239,52 @@ CREATE TABLE IF NOT EXISTS stock_status (
     source_url      TEXT,                         -- the Form 25 on EDGAR
     checked_at      TEXT NOT NULL
 ) WITHOUT ROWID;
+
+-- ----- Pre-aggregated tables for the UI, rebuilt at the end of each run -----
+-- (written with "only if changed" upserts; see Db::refresh_aggregates)
+
+CREATE TABLE IF NOT EXISTS agg_tickers (
+    ticker           TEXT PRIMARY KEY,
+    holders          INTEGER NOT NULL,            -- politicians with an open position
+    open_positions   INTEGER NOT NULL,
+    avg_days_held    INTEGER,
+    holding          TEXT,                        -- JSON array of names holding now
+    previously_held  TEXT                         -- JSON array of names who held and sold
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS agg_committee_held (
+    committee_code  TEXT NOT NULL,
+    ticker          TEXT NOT NULL,
+    holders         INTEGER NOT NULL,
+    politicians     TEXT,                         -- JSON array
+    PRIMARY KEY (committee_code, ticker)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS agg_committees (
+    code        TEXT PRIMARY KEY,
+    chair       TEXT,
+    top_stocks  TEXT,                             -- JSON [{ticker, holders}] top 5
+    buys_90d    INTEGER NOT NULL,
+    sells_90d   INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS agg_leaderboard (
+    window        TEXT NOT NULL,                  -- '6' | '12' | 'all' (months)
+    id            TEXT NOT NULL,                  -- bioguide id, else filed name
+    name          TEXT,
+    party         TEXT,
+    state         TEXT,
+    chamber       TEXT,
+    trades        INTEGER NOT NULL,
+    avg_roi       REAL,
+    weighted_roi  REAL,
+    win_rate      REAL,
+    volume        REAL,
+    PRIMARY KEY (window, id)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS holding_ticker_idx ON holding_periods (ticker, is_open);
+CREATE INDEX IF NOT EXISTS holding_bioguide_idx ON holding_periods (bioguide_id, is_open);
+CREATE INDEX IF NOT EXISTS trades_bioguide_date_idx ON trades (bioguide_id, transaction_date);
+CREATE INDEX IF NOT EXISTS memberships_committee_idx ON committee_memberships (committee_code);
+CREATE INDEX IF NOT EXISTS holding_purchase_idx ON holding_periods (purchase_trade_id);

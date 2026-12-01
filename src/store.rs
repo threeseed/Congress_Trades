@@ -63,9 +63,22 @@ impl Backend {
         match self {
             Backend::Sqlite(c) => {
                 let tx = c.transaction()?;
+                let timing = std::env::var_os("CT_SQL_TIMING").is_some();
                 for s in statements {
+                    let t0 = std::time::Instant::now();
                     tx.execute_batch(s).with_context(|| truncate(s))?;
                     changed += tx.changes();
+                    if timing {
+                        eprintln!(
+                            "{:>7.0} ms  {}",
+                            t0.elapsed().as_secs_f64() * 1e3,
+                            truncate(s)
+                                .split_whitespace()
+                                .take(8)
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        );
+                    }
                 }
                 tx.commit()?;
             }

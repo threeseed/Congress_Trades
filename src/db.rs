@@ -21,6 +21,12 @@ pub struct Db(pub Backend, pub Run);
 
 /// A filing that fails this many times is skipped on later runs.
 pub const MAX_FILING_ATTEMPTS: i64 = 3;
+
+const MIGRATIONS: &[&str] = &[
+    "ALTER TABLE holding_periods ADD COLUMN ticker TEXT",
+    "ALTER TABLE holding_periods ADD COLUMN bioguide_id TEXT",
+    "ALTER TABLE holding_periods ADD COLUMN politician_name TEXT",
+];
 /// Errors from the network or the source site (403s, timeouts, outages) are
 /// always retried; only filings that fail to parse are given up on.
 const TRANSIENT_ERROR_SQL: &str =
@@ -198,6 +204,18 @@ impl Db {
     }
 
     pub fn init(&mut self) -> Result<()> {
+        // Columns added after a table was first created. SQLite has no
+        // "ADD COLUMN IF NOT EXISTS", so run each on its own and ignore
+        // "duplicate column" (already added) and "no such table" (new database:
+        // the CREATE TABLE below already has the column).
+        for m in MIGRATIONS {
+            if let Err(e) = self.0.exec(&[m.to_string()]) {
+                let msg = format!("{e:#}");
+                if !msg.contains("duplicate column") && !msg.contains("no such table") {
+                    return Err(e);
+                }
+            }
+        }
         self.0.exec(&split_sql(SCHEMA))?;
         Ok(())
     }
@@ -622,6 +640,89 @@ impl Db {
             .to_string()])
     }
 
+    /// Rebuild the UI's pre-aggregated tables. Each upsert writes only rows
+    /// whose values changed; rows that no longer apply are deleted.
+    pub fn refresh_aggregates(&mut self) -> Result<u64> {
+        let who = "COALESCE(h.bioguide_id, h.politician_name)";
+        let weight = "COALESCE((t.amount_min + COALESCE(t.amount_max, t.amount_min)) / 2.0, 1.0)";
+        let mut st = vec![
+            format!(
+                "INSERT INTO agg_tickers (ticker, holders, open_positions, avg_days_held, holding, previously_held)
+                 SELECT h.ticker,
+                        COUNT(DISTINCT CASE WHEN h.is_open THEN {who} END),
+                        SUM(h.is_open),
+                        CAST(ROUND(AVG(CASE WHEN h.is_open THEN h.days_held END)) AS INTEGER),
+                        (SELECT json_group_array(DISTINCT x.politician_name) FROM holding_periods x WHERE x.ticker = h.ticker AND x.is_open),
+                        (SELECT json_group_array(DISTINCT x.politician_name) FROM holding_periods x WHERE x.ticker = h.ticker AND NOT x.is_open)
+                 FROM holdings_detail h WHERE h.ticker IS NOT NULL
+                 GROUP BY h.ticker
+                 {}",
+                upsert_changed("ticker", "agg_tickers", &["holders", "open_positions", "avg_days_held", "holding", "previously_held"])
+            ),
+            "DELETE FROM agg_tickers WHERE ticker NOT IN (SELECT ticker FROM holding_periods WHERE ticker IS NOT NULL)".into(),
+            format!(
+                "INSERT INTO agg_committee_held (committee_code, ticker, holders, politicians)
+                 SELECT m.committee_code, h.ticker, COUNT(DISTINCT h.bioguide_id), json_group_array(DISTINCT h.politician_name)
+                 FROM committee_memberships m
+                 JOIN holding_periods h ON h.bioguide_id = m.bioguide_id AND h.is_open
+                 WHERE h.ticker IS NOT NULL
+                 GROUP BY m.committee_code, h.ticker
+                 {}",
+                upsert_changed("committee_code, ticker", "agg_committee_held", &["holders", "politicians"])
+            ),
+            "DELETE FROM agg_committee_held WHERE (committee_code, ticker) NOT IN (
+               SELECT DISTINCT m.committee_code, h.ticker FROM committee_memberships m
+               JOIN holding_periods h ON h.bioguide_id = m.bioguide_id AND h.is_open WHERE h.ticker IS NOT NULL)"
+                .into(),
+            format!(
+                "INSERT INTO agg_committees (code, chair, top_stocks, buys_90d, sells_90d)
+                 SELECT c.code,
+                        (SELECT p.full_name FROM committee_memberships m JOIN politicians p ON p.bioguide_id = m.bioguide_id
+                          WHERE m.committee_code = c.code AND m.is_leader LIMIT 1),
+                        (SELECT json_group_array(json_object('ticker', ticker, 'holders', holders)) FROM (
+                           SELECT ticker, holders FROM agg_committee_held a WHERE a.committee_code = c.code
+                           ORDER BY holders DESC, ticker LIMIT 5)),
+                        (SELECT COUNT(*) FROM committee_memberships m JOIN trades t ON t.bioguide_id = m.bioguide_id
+                          WHERE m.committee_code = c.code AND t.transaction_type = 'P' AND t.transaction_date >= date('now', '-90 days')),
+                        (SELECT COUNT(*) FROM committee_memberships m JOIN trades t ON t.bioguide_id = m.bioguide_id
+                          WHERE m.committee_code = c.code AND t.transaction_type = 'S' AND t.transaction_date >= date('now', '-90 days'))
+                 FROM committees c WHERE true
+                 {}",
+                upsert_changed("code", "agg_committees", &["chair", "top_stocks", "buys_90d", "sells_90d"])
+            ),
+            "DELETE FROM agg_committees WHERE code NOT IN (SELECT code FROM committees)".into(),
+        ];
+        for (window, months) in [("6", Some(6)), ("12", Some(12)), ("all", None::<i32>)] {
+            let since = months.map_or(String::new(), |m| {
+                format!("AND t.disclosure_date >= date('now', '-{m} months')")
+            });
+            st.push(format!(
+                "INSERT INTO agg_leaderboard (window, id, name, party, state, chamber, trades, avg_roi, weighted_roi, win_rate, volume)
+                 SELECT {w}, COALESCE(t.bioguide_id, t.politician_name), MAX(COALESCE(p.full_name, t.politician_name)),
+                        MAX(p.party), MAX(p.state), MAX(COALESCE(p.chamber, t.chamber)), COUNT(*),
+                        AVG(r.directional_roi_pct),
+                        SUM(r.directional_roi_pct * {weight}) / SUM({weight}),
+                        CAST(SUM(r.directional_roi_pct > 0) AS REAL) / COUNT(*),
+                        SUM({weight})
+                 FROM trades t
+                 JOIN trade_returns r ON r.trade_id = t.trade_id
+                 LEFT JOIN politicians p ON p.bioguide_id = t.bioguide_id
+                 WHERE t.transaction_type IN ('P', 'S') {since}
+                 GROUP BY COALESCE(t.bioguide_id, t.politician_name)
+                 {}",
+                upsert_changed("window, id", "agg_leaderboard", &["name", "party", "state", "chamber", "trades", "avg_roi", "weighted_roi", "win_rate", "volume"]),
+                w = window.lit(),
+            ));
+            st.push(format!(
+                "DELETE FROM agg_leaderboard WHERE window = {w} AND id NOT IN (
+                   SELECT COALESCE(t.bioguide_id, t.politician_name) FROM trades t JOIN trade_returns r ON r.trade_id = t.trade_id
+                   WHERE t.transaction_type IN ('P', 'S') {since})",
+                w = window.lit()
+            ));
+        }
+        self.0.exec(&st)
+    }
+
     pub fn holding_trades(&mut self) -> Result<Vec<HoldingTrade>> {
         Ok(self
             .0
@@ -672,22 +773,30 @@ impl Db {
                     && (store::i(r, "is_open") == Some(1)) == h.is_open
             });
             if !unchanged {
+                // Ticker and politician come from the trade, in the same write.
+                let tid = h.purchase_trade_id.or(h.sale_trade_id).unwrap_or(0);
+                let from_trade =
+                    |col: &str| format!("(SELECT {col} FROM trades WHERE trade_id = {tid})");
                 rows.push(format!(
-                    "({},{},{},{},{},{})",
+                    "({},{},{},{},{},{},{},{},{})",
                     k.lit(),
                     h.purchase_trade_id.lit(),
                     h.sale_trade_id.lit(),
                     h.purchase_date.lit(),
                     h.sale_date.lit(),
-                    h.is_open.lit()
+                    h.is_open.lit(),
+                    from_trade("ticker"),
+                    from_trade("bioguide_id"),
+                    from_trade("politician_name")
                 ));
             }
             keep.insert(k);
         }
         let mut st = multi_insert(
-            "INSERT INTO holding_periods (holding_key, purchase_trade_id, sale_trade_id, purchase_date, sale_date, is_open)",
+            "INSERT INTO holding_periods (holding_key, purchase_trade_id, sale_trade_id, purchase_date, sale_date, is_open,
+               ticker, bioguide_id, politician_name)",
             &rows,
-            &upsert_changed("holding_key", "holding_periods", &["purchase_trade_id", "sale_trade_id", "purchase_date", "sale_date", "is_open"]),
+            &upsert_changed("holding_key", "holding_periods", &["purchase_trade_id", "sale_trade_id", "purchase_date", "sale_date", "is_open", "ticker", "bioguide_id", "politician_name"])
         );
         let stale: Vec<&String> = existing.keys().filter(|k| !keep.contains(*k)).collect();
         for c in stale.chunks(500) {
@@ -696,6 +805,17 @@ impl Db {
                 in_list(c)
             ));
         }
+        // Copy ticker and politician from the trade (only where they differ, e.g.
+        // new rows, or a trade later linked to a bioguide id).
+        st.push(
+            "UPDATE holding_periods SET (ticker, bioguide_id, politician_name) = (
+               SELECT t.ticker, t.bioguide_id, t.politician_name FROM trades t
+               WHERE t.trade_id = COALESCE(holding_periods.purchase_trade_id, holding_periods.sale_trade_id))
+             WHERE (ticker, bioguide_id, politician_name) IS NOT (
+               SELECT t.ticker, t.bioguide_id, t.politician_name FROM trades t
+               WHERE t.trade_id = COALESCE(holding_periods.purchase_trade_id, holding_periods.sale_trade_id))"
+                .to_string(),
+        );
         self.0.exec(&st)
     }
 }
@@ -1030,6 +1150,70 @@ mod tests {
             vec!["ZZZ".to_string()]
         );
         assert!(d.delisted_tickers().unwrap().contains("DEACU"));
+    }
+
+    #[test]
+    fn aggregates() {
+        let mut d = db();
+        let mut t1 = trade("1", "AAPL", 'P', "2024-01-01");
+        t1.politician_name = "A B".into();
+        d.insert_trades(&[t1, trade("2", "AAPL", 'P', "2024-01-02")])
+            .unwrap();
+        d.link_trades(&[(1, "B1".into())]).unwrap();
+        d.0.exec(&[
+            "INSERT INTO politicians VALUES ('B1','A B','A','B','house','CA',1,'Democrat')".into(),
+            "INSERT INTO committees VALUES ('HSAG','Ag','house',NULL)".into(),
+            "INSERT INTO committee_memberships VALUES ('B1','HSAG','Chairman',1,'majority',1,0)"
+                .into(),
+        ])
+        .unwrap();
+        let info = StockInfo {
+            ticker: "AAPL".into(),
+            name: Some("Apple".into()),
+            ..Default::default()
+        };
+        d.save_stock(
+            &info,
+            &[px("2024-01-02", 100.0), px("2024-06-03", 150.0)],
+            None,
+        )
+        .unwrap();
+        d.record_entry_prices().unwrap();
+        let h = crate::holdings::compute(
+            d.holding_trades().unwrap(),
+            NaiveDate::from_ymd_opt(2024, 6, 1).unwrap(),
+        );
+        d.save_holdings(&h).unwrap();
+
+        assert!(d.refresh_aggregates().unwrap() > 0);
+        let t = one(&mut d, "SELECT * FROM agg_tickers WHERE ticker = 'AAPL'");
+        assert_eq!(
+            (t["holders"].as_i64(), t["open_positions"].as_i64()),
+            (Some(2), Some(2))
+        );
+        let c = one(&mut d, "SELECT * FROM agg_committees WHERE code = 'HSAG'");
+        assert_eq!(c["chair"], "A B");
+        assert!(c["top_stocks"].as_str().unwrap().contains("AAPL"));
+        assert_eq!(
+            one(&mut d, "SELECT holders FROM agg_committee_held")["holders"],
+            1
+        );
+        let l = one(
+            &mut d,
+            "SELECT * FROM agg_leaderboard WHERE window = 'all' AND id = 'B1'",
+        );
+        assert!((l["avg_roi"].as_f64().unwrap() - 50.0).abs() < 1e-9);
+        // Nothing changed: nothing rewritten.
+        assert_eq!(d.refresh_aggregates().unwrap(), 0);
+        // A position that no longer exists is removed from the summaries.
+        d.0.exec(&["DELETE FROM committee_memberships".into()])
+            .unwrap();
+        d.refresh_aggregates().unwrap();
+        assert!(d
+            .0
+            .query("SELECT * FROM agg_committee_held")
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
