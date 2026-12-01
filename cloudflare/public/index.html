@@ -80,6 +80,13 @@ td.nowrap { white-space: nowrap; }
 .start:disabled { opacity: .5; cursor: default; }
 #st-start-msg { margin: 8px 0 0; }
 .chip.delisted { background: var(--down); color: #fff; cursor: help; }
+a.plink { color: inherit; text-decoration: none; }
+a.plink:hover { text-decoration: underline; }
+a.chip.plink:hover { background: var(--accent); color: #fff; text-decoration: none; }
+.tx { display: inline-block; border-radius: 4px; padding: 0 6px; font-size: 12px; font-weight: 600; }
+.tx.P { background: color-mix(in srgb, var(--up) 18%, transparent); color: var(--up); }
+.tx.S { background: color-mix(in srgb, var(--down) 18%, transparent); color: var(--down); }
+.back { background: none; border: 0; color: var(--accent); font: inherit; cursor: pointer; padding: 0; margin-bottom: 8px; }
 </style>
 </head>
 <body>
@@ -92,6 +99,7 @@ td.nowrap { white-space: nowrap; }
     <button role="tab" data-tab="committees">Committees</button>
     <button role="tab" data-tab="leaderboard">Leaderboard</button>
     <button role="tab" data-tab="portfolio">Recommended portfolio</button>
+    <button role="tab" data-tab="common">Common trades</button>
     <button role="tab" data-tab="status">Status</button>
   </nav>
 </header>
@@ -160,6 +168,30 @@ td.nowrap { white-space: nowrap; }
       <p class="disclaimer">Built mechanically from public disclosures, which lag trades by up to 45 days. Past returns do not predict future returns. Not investment advice.</p>
     </div>
   </section>
+  <section id="tab-common" hidden>
+    <div class="card">
+      <h2>Common trades</h2>
+      <p class="note">The same stock bought (or sold) by two or more politicians within a week of each other, with the average return since each trade was disclosed. Click a name to see all of that politician's trades.</p>
+      <div class="controls">
+        <div class="seg" id="ct-type"><button data-v="" aria-pressed="true">All</button><button data-v="P">Buys</button><button data-v="S">Sells</button></div>
+        <div class="seg" id="ct-min"><button data-v="2" aria-pressed="true">2+</button><button data-v="3">3+</button><button data-v="5">5+</button></div>
+        <div class="seg" id="ct-days"><button data-v="90">90 days</button><button data-v="365" aria-pressed="true">1 year</button><button data-v="all">All</button></div>
+        <select id="ct-sort" aria-label="Sort">
+          <option value="recent">Most recent</option><option value="politicians">Most politicians</option>
+          <option value="return">Best return</option><option value="volume">Largest</option>
+        </select>
+      </div>
+      <div id="common"></div>
+    </div>
+  </section>
+
+  <section id="tab-politician" hidden>
+    <div class="card">
+      <button class="back" onclick="history.length > 1 ? history.back() : show('leaderboard')">← Back</button>
+      <div id="politician"></div>
+    </div>
+  </section>
+
   <section id="tab-status" hidden>
     <div class="card">
       <div class="controls" style="justify-content: space-between">
@@ -196,6 +228,14 @@ const chips = (xs, max = 6) => {
   const list = (xs || []).filter(Boolean);
   const more = list.length > max ? `<span class="nm">+${list.length - max} more</span>` : "";
   return list.slice(0, max).map((x) => `<span class="chip">${esc(x)}</span>`).join("") + more || '<span class="nm">—</span>';
+};
+// Politician link (bioguide id, or filed name for former members).
+const plink = (name, id) => `<a class="plink" href="#politician/${encodeURIComponent(id || name)}">${esc(name)}</a>`;
+// Chips of politicians: names (strings) or {id, name} objects; each opens the politician.
+const pchips = (xs, max = 6) => {
+  const list = (xs || []).filter(Boolean).map((x) => typeof x === "string" ? { name: x } : x);
+  const more = list.length > max ? `<span class="nm">+${list.length - max} more</span>` : "";
+  return list.slice(0, max).map((x) => `<a class="chip plink" href="#politician/${encodeURIComponent(x.id || x.name)}">${esc(x.name)}</a>`).join("") + more || '<span class="nm">—</span>';
 };
 // Stock cell; `row` may carry stock_status / stock_reason from SEC EDGAR.
 const stock = (t, n, row) => `<span class="tk">${esc(t)}</span>${row?.stock_status === "delisted"
@@ -234,6 +274,7 @@ const loaders = {};
 function show(tab) {
   document.querySelectorAll("nav button").forEach((b) => b.setAttribute("aria-selected", b.dataset.tab === tab));
   document.querySelectorAll("main section").forEach((s) => s.hidden = s.id !== `tab-${tab}`);
+  if (tab === "politician") { loaders.politician(); window.scrollTo(0, 0); return; }
   if (!loaded[tab]) { loaded[tab] = true; loaders[tab](); }
   history.replaceState(null, "", `#${tab}`);
 }
@@ -251,7 +292,7 @@ const loadDelisted = () => render($("#delisted"), "/api/delisted", (rows) =>
 loaders.popular = () => { loadDelisted(); return render($("#popular"), "/api/popular?limit=30", (rows) => {
   const max = Math.max(...rows.map((r) => r.holders));
   return table([["Stock"], ["Politicians"], ["Holders", "num"], [""], ["Avg days held", "num"], ["1y change", "num"]],
-    rows.map((r) => `<tr><td>${stock(r.ticker, r.name, r)}</td><td>${chips(r.politicians, 4)}</td>
+    rows.map((r) => `<tr><td>${stock(r.ticker, r.name, r)}</td><td>${pchips(r.politicians, 4)}</td>
       <td class="num">${r.holders}</td><td><div class="bar"><i style="width:${(r.holders / max) * 100}%"></i></div></td>
       <td class="num">${r.avg_days_held ?? "—"}</td><td class="num">${pct(r.change_1y)}</td></tr>`));
 }); };
@@ -263,7 +304,7 @@ loaders.movers = () => render($("#movers"), `/api/movers?dir=${mvDir()}&period=$
   table([["Stock"], ["Change", "num"], ["From", "num"], ["Holding now"], ["Previously held"]],
     rows.map((r) => `<tr><td>${stock(r.ticker, r.name)}</td><td class="num">${pct(r.change_pct)}</td>
       <td class="num">$${Number(r.from_price).toFixed(2)}<div class="nm">${date(r.price_date)}</div></td>
-      <td>${chips(r.holding, 4)}</td><td>${chips(r.previously_held, 4)}</td></tr>`)));
+      <td>${pchips(r.holding, 4)}</td><td>${pchips(r.previously_held, 4)}</td></tr>`)));
 
 // (c) Committees
 let committeeList = [];
@@ -290,7 +331,7 @@ function overview() {
 function tradeRows(rows) {
   if (!rows.length) return '<div class="empty">None in this window.</div>';
   return table([["Date"], ["Politician"], ["Stock"], ["Amount", "num"], ["Since", "num"]],
-    rows.map((t) => `<tr><td class="nowrap">${date(t.transaction_date)}</td><td>${esc(t.politician)}</td><td>${stock(t.ticker, t.name, t)}</td>
+    rows.map((t) => `<tr><td class="nowrap">${date(t.transaction_date)}</td><td>${plink(t.politician)}</td><td>${stock(t.ticker, t.name, t)}</td>
       <td class="num">${range(t.amount_min, t.amount_max)}</td><td class="num">${pct(t.roi_pct)}</td></tr>`));
 }
 function loadCommittee() {
@@ -299,10 +340,10 @@ function loadCommittee() {
   if (!code) { el.innerHTML = committeeList.length ? overview() : '<div class="empty">No data yet.</div>'; return; }
   render(el, `/api/committees/${encodeURIComponent(code)}?days=${$("#cm-days").value}`, (c) => `
     <h2 style="margin-top:8px">${esc(c.name)}</h2>
-    <p class="note">${c.members.map((m) => `<span class="chip ${m.is_leader || m.is_ranking ? "lead" : ""}">${esc(m.full_name)}${m.title ? " · " + esc(m.title) : ""}</span>`).join("")}</p>
+    <p class="note">${c.members.map((m) => `<a class="chip plink ${m.is_leader || m.is_ranking ? "lead" : ""}" href="#politician/${encodeURIComponent(m.bioguide_id)}">${esc(m.full_name)}${m.title ? " · " + esc(m.title) : ""}</a>`).join("")}</p>
     <div class="grid">
       <div><h2>Most held by members</h2>${c.held.length ? table([["Stock"], ["Holders", "num"], ["Who"]],
-        c.held.map((h) => `<tr><td>${stock(h.ticker, h.name, h)}</td><td class="num">${h.holders}</td><td>${chips(h.politicians, 3)}</td></tr>`)) : '<div class="empty">No open positions.</div>'}</div>
+        c.held.map((h) => `<tr><td>${stock(h.ticker, h.name, h)}</td><td class="num">${h.holders}</td><td>${pchips(h.politicians, 3)}</td></tr>`)) : '<div class="empty">No open positions.</div>'}</div>
       <div><h2>Recent purchases</h2>${tradeRows(c.purchases)}</div>
       <div><h2>Recent sales</h2>${tradeRows(c.sales)}</div>
     </div>`);
@@ -319,17 +360,82 @@ const lbWindow = segment("#lb-window", () => loaders.leaderboard());
 $("#lb-min").addEventListener("change", () => loaders.leaderboard());
 loaders.leaderboard = () => render($("#leaderboard"), `/api/leaderboard?window=${lbWindow()}&min_trades=${$("#lb-min").value}`, (rows) =>
   table([["#", "num"], ["Politician"], ["Weighted return", "num"], ["Avg return", "num"], ["Win rate", "num"], ["Trades", "num"]],
-    rows.map((r, i) => `<tr><td class="num">${i + 1}</td><td>${esc(r.name)}<div class="nm">${esc([r.party, r.state, r.chamber].filter(Boolean).join(" · "))}</div></td>
+    rows.map((r, i) => `<tr><td class="num">${i + 1}</td><td>${plink(r.name, r.id)}<div class="nm">${esc([r.party, r.state, r.chamber].filter(Boolean).join(" · "))}</div></td>
       <td class="num">${pct(r.weighted_roi)}</td><td class="num">${pct(r.avg_roi)}</td>
       <td class="num">${Math.round(r.win_rate * 100)}%</td><td class="num">${r.trades}</td></tr>`)));
+
+// (f) Common trades
+const TX = { P: "Buy", S: "Sell" };
+const ctType = segment("#ct-type", () => loaders.common());
+const ctMin = segment("#ct-min", () => loaders.common());
+const ctDays = segment("#ct-days", () => loaders.common());
+$("#ct-sort").addEventListener("change", () => loaders.common());
+loaders.common = () => render($("#common"),
+  `/api/common?type=${ctType()}&min=${ctMin()}&days=${ctDays()}&sort=${$("#ct-sort").value}`, (rows) =>
+  table([["When"], ["Stock"], [""], ["Politicians"], ["Trades", "num"], ["Size", "num"], ["Return", "num"], ["Stock since", "num"]],
+    rows.map((c) => `<tr><td class="nowrap">${date(c.start_date)}${c.end_date !== c.start_date ? `<div class="nm">to ${date(c.end_date)}</div>` : ""}</td>
+      <td>${stock(c.ticker, c.name, c)}</td><td><span class="tx ${esc(c.transaction_type)}">${TX[c.transaction_type]}</span></td>
+      <td>${pchips(c.names, 5)}</td><td class="num">${c.trades}</td><td class="num">~${money(c.volume)}</td>
+      <td class="num" title="Average return since disclosure; for sales, a fall in the price counts as a gain">${pct(c.avg_return)}</td>
+      <td class="num">${pct(c.avg_roi)}</td></tr>`)));
+
+// (g) Politician page (#politician/<id>)
+let politicianId = null;
+const polType = { v: "" };
+function renderPolitician(p) {
+  const st = (w, label) => p.stats[w]
+    ? `<div class="stat"><b>${pct(p.stats[w].weighted_roi)}</b><span>${label} · ${p.stats[w].trades} trades · ${Math.round(p.stats[w].win_rate * 100)}% wins</span></div>`
+    : `<div class="stat"><b>—</b><span>${label}</span></div>`;
+  const trades = p.trades.filter((t) => !polType.v || t.transaction_type === polType.v);
+  return `
+    <h2 style="font-size:20px">${esc(p.name)}</h2>
+    <p class="note">${esc([p.party, p.state && (p.state + (p.district ? "-" + p.district : "")), p.chamber].filter(Boolean).join(" · ") || "")}${p.current_member ? "" : " Not a current member of Congress."}</p>
+    ${committeeChips(p.committees)}
+    <div class="stats">${st("all", "All time")}${st("12", "Last 12 months")}${st("6", "Last 6 months")}
+      <div class="stat"><b>${p.holdings.length}</b><span>open positions</span></div></div>
+    ${p.holdings.length ? `<h2>Currently held</h2>${table([["Stock"], ["Since"], ["Days held", "num"]],
+      p.holdings.map((h) => `<tr><td>${stock(h.ticker, h.name, h)}</td><td class="nowrap">${date(h.purchase_date)}</td><td class="num">${h.days_held ?? "—"}</td></tr>`))}` : ""}
+    <div class="controls" style="justify-content:space-between;margin-top:16px"><h2 style="margin:0">Trades (${trades.length})</h2>
+      <div class="seg" id="pol-type">${[["", "All"], ["P", "Buys"], ["S", "Sells"]].map(([v, l]) => `<button data-v="${v}" aria-pressed="${polType.v === v}">${l}</button>`).join("")}</div></div>
+    ${trades.length ? table([["Date"], ["Stock"], [""], ["Owner"], ["Amount", "num"], ["Return", "num"], ["Stock since", "num"]],
+      trades.map((t) => `<tr><td class="nowrap">${date(t.transaction_date)}<div class="nm">disclosed ${date(t.disclosure_date)}</div></td>
+        <td>${t.ticker ? stock(t.ticker, t.name, t) : `<span class="nm">${esc(t.name || "—")}</span>`}</td>
+        <td><span class="tx ${esc(t.transaction_type)}">${TX[t.transaction_type] || esc(t.transaction_type || "")}${t.is_partial ? " (partial)" : ""}</span></td>
+        <td>${esc(t.owner || "")}</td><td class="num">${range(t.amount_min, t.amount_max)}</td>
+        <td class="num">${pct(t.directional_roi_pct)}</td><td class="num">${pct(t.roi_pct)}</td></tr>`)) : '<div class="empty">No trades.</div>'}`;
+}
+// Main committees, plus subcommittees the politician leads; other subcommittees as a count.
+function committeeChips(cs) {
+  if (!cs.length) return "";
+  const shown = cs.filter((c) => !c.parent_code || c.is_leader || c.is_ranking);
+  const hidden = cs.length - shown.length;
+  const name = (c) => c.parent_code ? c.name.split(" — ").pop() : c.name;
+  return `<p class="note">${shown.map((c) => `<span class="chip ${c.is_leader || c.is_ranking ? "lead" : ""}" title="${esc(c.name)}">${esc(name(c))}${c.title ? " · " + esc(c.title) : ""}</span>`).join("")}${hidden ? `<span class="nm"> +${hidden} subcommittees</span>` : ""}</p>`;
+}
+let politicianData = null;
+loaders.politician = async () => {
+  const el = $("#politician");
+  el.innerHTML = '<div class="loading">Loading…</div>';
+  try {
+    politicianData = await api(`/api/politicians/${encodeURIComponent(politicianId)}`);
+    el.innerHTML = renderPolitician(politicianData);
+  } catch (e) {
+    el.innerHTML = `<div class="error">Could not load: ${esc(e.message)}</div>`;
+  }
+};
+$("#politician").addEventListener("click", (e) => {
+  const b = e.target.closest("#pol-type button"); if (!b || !politicianData) return;
+  polType.v = b.dataset.v;
+  $("#politician").innerHTML = renderPolitician(politicianData);
+});
 
 // (e) Portfolio
 loaders.portfolio = () => render($("#portfolio"), "/api/portfolio", (d) => {
   if (!d.picks.length) return '<div class="empty">Not enough recent purchases by top performers yet.</div>';
-  return `<div class="stats">${d.leaders.slice(0, 4).map((l) => `<div class="stat"><b>${pct(l.weighted_roi)}</b><span>${esc(l.name)} · ${l.trades} trades</span></div>`).join("")}</div>` +
+  return `<div class="stats">${d.leaders.slice(0, 4).map((l) => `<div class="stat"><b>${pct(l.weighted_roi)}</b><span>${plink(l.name, l.id)} · ${l.trades} trades</span></div>`).join("")}</div>` +
     table([["Stock"], ["Allocation", "num"], [""], ["Bought by"], ["Last bought"], ["3m momentum", "num"]],
       d.picks.map((p) => `<tr><td>${stock(p.ticker, p.name)}</td><td class="num">${(p.weight * 100).toFixed(1)}%</td>
-        <td><div class="bar"><i style="width:${p.weight * 100}%"></i></div></td><td>${chips(p.backers, 3)}</td>
+        <td><div class="bar"><i style="width:${p.weight * 100}%"></i></div></td><td>${pchips(p.backers, 3)}</td>
         <td>${date(p.last_bought)}</td><td class="num">${pct(p.momentum_3m)}</td></tr>`));
 });
 
@@ -440,7 +546,15 @@ api("/api/summary").then((s) => {
   $("#summary").textContent = `${Number(s.trades).toLocaleString()} trades by ${s.politicians} politicians in ${s.tickers} stocks · latest disclosure ${date(s.latest_disclosure)} · prices as of ${date(s.prices_as_of)}`;
 }).catch(() => {});
 
-const fromHash = () => show((location.hash.slice(1) in loaders) ? location.hash.slice(1) : "popular");
+const fromHash = () => {
+  const h = location.hash.slice(1);
+  if (h.startsWith("politician/")) {
+    politicianId = decodeURIComponent(h.slice("politician/".length));
+    polType.v = "";
+    return show("politician");
+  }
+  show(h in loaders && h !== "politician" ? h : "popular");
+};
 window.addEventListener("hashchange", fromHash);
 fromHash();
 </script>

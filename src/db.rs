@@ -506,7 +506,6 @@ impl Db {
             .collect())
     }
 
-
     pub fn delisted_tickers(&mut self) -> Result<HashSet<String>> {
         Ok(self
             .0
@@ -767,6 +766,112 @@ impl Db {
             ));
         }
         self.0.exec(&st)
+    }
+
+    /// Rebuild the common-trades groups (same stock and direction, several
+    /// politicians within `window_days`). Only new or changed groups are written.
+    pub fn refresh_common_trades(&mut self, window_days: i64) -> Result<u64> {
+        use crate::common::{group, TradeRef};
+        let trades: Vec<TradeRef> = self
+            .0
+            .query(
+                "SELECT t.trade_id, t.ticker, t.transaction_type, t.transaction_date,
+                        COALESCE(t.bioguide_id, t.politician_name) AS who,
+                        COALESCE(p.full_name, t.politician_name) AS name,
+                        COALESCE((t.amount_min + COALESCE(t.amount_max, t.amount_min)) / 2.0, 0) AS amount
+                 FROM trades t LEFT JOIN politicians p ON p.bioguide_id = t.bioguide_id
+                 WHERE t.ticker IS NOT NULL AND t.transaction_date IS NOT NULL AND t.transaction_type IN ('P', 'S')",
+            )?
+            .iter()
+            .filter_map(|r| {
+                Some(TradeRef {
+                    trade_id: store::i(r, "trade_id")?,
+                    ticker: store::s(r, "ticker")?,
+                    tx_type: store::s(r, "transaction_type")?.chars().next()?,
+                    date: store::date(r, "transaction_date")?,
+                    who: store::s(r, "who")?,
+                    name: store::s(r, "name")?,
+                    amount: r.get("amount").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                })
+            })
+            .collect();
+        let groups = group(trades, window_days, 2);
+        let existing: HashMap<String, String> = self
+            .0
+            .query("SELECT group_key, trade_ids, names FROM agg_common_trades")?
+            .iter()
+            .filter_map(|r| {
+                Some((
+                    store::s(r, "group_key")?,
+                    format!("{}|{}", store::s(r, "trade_ids")?, store::s(r, "names")?),
+                ))
+            })
+            .collect();
+        let mut st = Vec::new();
+        let mut rows = Vec::new();
+        let mut keep = HashSet::new();
+        for g in &groups {
+            let ids = serde_json::to_string(&g.trade_ids)?;
+            let names = serde_json::to_string(
+                &g.politicians
+                    .iter()
+                    .map(|(id, name)| serde_json::json!({ "id": id, "name": name }))
+                    .collect::<Vec<_>>(),
+            )?;
+            keep.insert(g.key.clone());
+            if existing.get(&g.key) == Some(&format!("{ids}|{names}")) {
+                continue; // unchanged
+            }
+            rows.push(format!(
+                "({},{},{},{},{},{},{},{},{},{})",
+                g.key.lit(),
+                g.ticker.lit(),
+                g.tx_type.lit(),
+                g.start.lit(),
+                g.end.lit(),
+                (g.politicians.len() as i64).lit(),
+                (g.trade_ids.len() as i64).lit(),
+                g.volume.lit(),
+                names.lit(),
+                ids.lit()
+            ));
+            st.push(format!(
+                "DELETE FROM agg_common_trade_members WHERE group_key = {}",
+                g.key.lit()
+            ));
+            let members: Vec<String> = g
+                .trade_ids
+                .iter()
+                .map(|id| format!("({},{id})", g.key.lit()))
+                .collect();
+            st.extend(multi_insert(
+                "INSERT INTO agg_common_trade_members (group_key, trade_id)",
+                &members,
+                "",
+            ));
+        }
+        let mut all = multi_insert(
+            "INSERT INTO agg_common_trades (group_key, ticker, transaction_type, start_date, end_date, politicians, trades, volume, names, trade_ids)",
+            &rows,
+            &upsert_changed(
+                "group_key",
+                "agg_common_trades",
+                &["ticker", "transaction_type", "start_date", "end_date", "politicians", "trades", "volume", "names", "trade_ids"],
+            ),
+        );
+        all.extend(st);
+        let stale: Vec<&String> = existing.keys().filter(|k| !keep.contains(*k)).collect();
+        for c in stale.chunks(300) {
+            all.push(format!(
+                "DELETE FROM agg_common_trade_members WHERE group_key IN ({})",
+                in_list(c)
+            ));
+            all.push(format!(
+                "DELETE FROM agg_common_trades WHERE group_key IN ({})",
+                in_list(c)
+            ));
+        }
+        self.0.exec(&all)
     }
 
     pub fn holding_trades(&mut self) -> Result<Vec<HoldingTrade>> {
@@ -1277,6 +1382,45 @@ mod tests {
             .query("SELECT * FROM agg_committee_held")
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn common_trades_sync() {
+        let mut d = db();
+        let mk = |id: &str, who: &str, day: &str| {
+            let mut t = trade(id, "NVDA", 'P', day);
+            t.politician_name = who.into();
+            t
+        };
+        d.insert_trades(&[
+            mk("1", "A", "2024-03-01"),
+            mk("2", "B", "2024-03-03"),
+            mk("3", "C", "2024-06-01"),
+        ])
+        .unwrap();
+        assert!(d.refresh_common_trades(7).unwrap() > 0);
+        let g = one(&mut d, "SELECT * FROM agg_common_trades");
+        assert_eq!(
+            (g["politicians"].as_i64(), g["trades"].as_i64()),
+            (Some(2), Some(2))
+        );
+        assert_eq!(g["group_key"], "NVDA|P|2024-03-01");
+        assert_eq!(
+            one(&mut d, "SELECT COUNT(*) AS n FROM agg_common_trade_members")["n"],
+            2
+        );
+        assert_eq!(d.refresh_common_trades(7).unwrap(), 0); // unchanged: nothing written
+                                                            // A third politician joins the group: the group and its members are rewritten.
+        d.insert_trades(&[mk("4", "D", "2024-03-05")]).unwrap();
+        d.refresh_common_trades(7).unwrap();
+        assert_eq!(
+            one(&mut d, "SELECT politicians FROM agg_common_trades")["politicians"],
+            3
+        );
+        assert_eq!(
+            one(&mut d, "SELECT COUNT(*) AS n FROM agg_common_trade_members")["n"],
+            3
+        );
     }
 
     #[test]

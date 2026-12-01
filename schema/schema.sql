@@ -288,3 +288,27 @@ CREATE INDEX IF NOT EXISTS holding_bioguide_idx ON holding_periods (bioguide_id,
 CREATE INDEX IF NOT EXISTS trades_bioguide_date_idx ON trades (bioguide_id, transaction_date);
 CREATE INDEX IF NOT EXISTS memberships_committee_idx ON committee_memberships (committee_code);
 CREATE INDEX IF NOT EXISTS holding_purchase_idx ON holding_periods (purchase_trade_id);
+
+-- Common trades: one stock bought (or sold) by several politicians within a
+-- few days of each other (see src/common.rs). Rebuilt by the aggregate step.
+CREATE TABLE IF NOT EXISTS agg_common_trades (
+    group_key         TEXT PRIMARY KEY,           -- ticker|type|start date
+    ticker            TEXT NOT NULL,
+    transaction_type  TEXT NOT NULL,              -- P | S
+    start_date        TEXT NOT NULL,
+    end_date          TEXT NOT NULL,
+    politicians       INTEGER NOT NULL,           -- distinct politicians
+    trades            INTEGER NOT NULL,
+    volume            REAL,                       -- sum of amount-range midpoints
+    names             TEXT,                       -- JSON [{id, name}]
+    trade_ids         TEXT                        -- JSON array of trade ids
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS common_start_idx ON agg_common_trades (start_date);
+
+CREATE TABLE IF NOT EXISTS agg_common_trade_members (
+    group_key  TEXT NOT NULL,
+    trade_id   INTEGER NOT NULL,
+    PRIMARY KEY (group_key, trade_id)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS trades_name_idx ON trades (politician_name);

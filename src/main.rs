@@ -1,6 +1,7 @@
 //! Congress Trades: ETL for U.S. House and Senate stock trade disclosures.
 
 mod committees;
+mod common;
 mod db;
 mod edgar;
 mod holdings;
@@ -553,9 +554,13 @@ fn run_holdings(db: &mut Db, today: NaiveDate) -> Result<()> {
     Ok(())
 }
 
+/// Trades of the same stock by different politicians this many days apart
+/// (or less) count as made at the same time.
+const COMMON_TRADE_WINDOW_DAYS: i64 = 7;
+
 fn run_aggregate(db: &mut Db) -> Result<()> {
     db.step("aggregate", 1);
-    let n = db.refresh_aggregates()?;
+    let n = db.refresh_aggregates()? + db.refresh_common_trades(COMMON_TRADE_WINDOW_DAYS)?;
     db.tick("summary tables");
     db.log(Level::Info, &format!("aggregate: {n} summary rows written"));
     Ok(())
