@@ -63,7 +63,7 @@ Requirements: Docker running, Node.js 18+, `jq`, and a Cloudflare account on the
 Manual control (public, no authentication; only one run at a time, and a manual start is refused with HTTP 429 within 10 minutes of the previous run):
 
 ```sh
-curl -X POST "https://congress-trades.<subdomain>.workers.dev/run?cmd=stocks"
+curl "https://congress-trades.<subdomain>.workers.dev/run?cmd=stocks"   # GET or POST; or use "Start full run" on the Status tab
 curl "https://congress-trades.<subdomain>.workers.dev/status"
 ```
 

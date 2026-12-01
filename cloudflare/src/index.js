@@ -1,7 +1,7 @@
 // Cloudflare Worker that runs the Congress Trades pipeline in a Container.
 //
 // - Cron trigger: runs `congress_trades all` daily.
-// - POST /run?cmd=<command>  : start a run now (public; one at a time, 10-minute cooldown).
+// - GET|POST /run?cmd=<command>: start a run now (public; one at a time, 10-minute cooldown).
 // - GET  /api/*               : public read-only JSON for the browsing UI (public/).
 // - GET  /status             : container state and last run (public).
 //
@@ -131,7 +131,7 @@ export default {
     if (url.pathname === "/status" && request.method === "GET") {
       return job(env).fetch("https://job/status");
     }
-    if (url.pathname === "/run" && request.method === "POST") {
+    if (url.pathname === "/run" && (request.method === "POST" || request.method === "GET")) {
       const cmd = url.searchParams.get("cmd") ?? "all";
       if (!COMMANDS.includes(cmd)) {
         return Response.json({ error: `unknown command; use one of ${COMMANDS.join(", ")}` }, { status: 400 });
