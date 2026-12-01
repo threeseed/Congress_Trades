@@ -236,6 +236,92 @@ async function delisted(db) {
   );
 }
 
+// (f) Common trades: same stock and direction, several politicians within a week.
+async function common(db, q) {
+  const type = q.get("type") === "P" || q.get("type") === "S" ? q.get("type") : null;
+  const days = q.get("days") === "all" ? null : intParam(q.get("days"), 365, 7, 3650);
+  const sort = { politicians: "c.politicians DESC, c.start_date DESC", return: "avg_return DESC",
+    volume: "c.volume DESC" }[q.get("sort")] ?? "c.start_date DESC";
+  const rows = await all(
+    db,
+    `SELECT c.group_key, c.ticker, COALESCE(s.name, ss.issuer_name) AS name, c.transaction_type, c.start_date, c.end_date,
+            c.politicians, c.trades, c.volume, c.names,
+            AVG(r.roi_pct) AS avg_roi,
+            AVG(r.directional_roi_pct) AS avg_return,
+            ss.status AS stock_status, ss.reason AS stock_reason
+     FROM agg_common_trades c
+     LEFT JOIN agg_common_trade_members m ON m.group_key = c.group_key
+     LEFT JOIN trade_returns r ON r.trade_id = m.trade_id
+     LEFT JOIN stocks s ON s.ticker = c.ticker
+     LEFT JOIN stock_status ss ON ss.ticker = c.ticker
+     WHERE (?1 IS NULL OR c.transaction_type = ?1)
+       AND c.politicians >= ?2
+       AND (?3 IS NULL OR c.start_date >= date('now', '-' || ?3 || ' days'))
+     GROUP BY c.group_key
+     ORDER BY ${sort}
+     LIMIT ?4`,
+    type,
+    intParam(q.get("min"), 2, 2, 50),
+    days,
+    intParam(q.get("limit"), 100, 1, 500),
+  );
+  return parseJson(rows, "names");
+}
+
+// (g) One politician: profile, committees, stats, open positions and trades.
+// `id` is a bioguide id or a name as filed (for former members).
+async function politician(db, id) {
+  const p = await db
+    .prepare(
+      `SELECT bioguide_id, full_name, party, state, district, chamber FROM politicians
+       WHERE bioguide_id = ?1 OR full_name = ?1
+          OR bioguide_id = (SELECT bioguide_id FROM trades WHERE politician_name = ?1 AND bioguide_id IS NOT NULL LIMIT 1)
+       LIMIT 1`,
+    )
+    .bind(id)
+    .first();
+  const key = p?.bioguide_id ?? id;
+  // Trades are matched by bioguide id when known, else by the filed name.
+  const filter = p ? "t.bioguide_id = ?1" : "t.bioguide_id IS NULL AND t.politician_name = ?1";
+  const [committees, stats, holdings, trades] = await Promise.all([
+    p
+      ? all(db, `SELECT c.code, c.name, c.parent_code, m.title, m.is_leader, m.is_ranking FROM committee_memberships m
+                 JOIN committees c ON c.code = m.committee_code WHERE m.bioguide_id = ?
+                 ORDER BY m.is_leader DESC, m.is_ranking DESC, c.parent_code IS NOT NULL, c.name`, key)
+      : [],
+    all(db, `SELECT window, trades, avg_roi, weighted_roi, win_rate, volume FROM agg_leaderboard WHERE id = ?`, key),
+    all(db, `SELECT h.ticker, COALESCE(s.name, ss.issuer_name) AS name, h.purchase_date, h.days_held,
+                    ss.status AS stock_status, ss.reason AS stock_reason
+             FROM holdings_detail h LEFT JOIN stocks s ON s.ticker = h.ticker
+             LEFT JOIN stock_status ss ON ss.ticker = h.ticker
+             WHERE h.is_open AND ${p ? "h.bioguide_id = ?1" : "h.bioguide_id IS NULL AND h.politician_name = ?1"}
+             ORDER BY h.purchase_date DESC LIMIT 300`, key),
+    all(db, `SELECT t.trade_id, t.transaction_date, t.disclosure_date, t.transaction_type, t.is_partial, t.owner,
+                    t.ticker, COALESCE(s.name, t.asset_name) AS name, t.asset_type, t.amount_min, t.amount_max,
+                    r.roi_pct, r.directional_roi_pct, ss.status AS stock_status, ss.reason AS stock_reason,
+                    t.politician_name
+             FROM trades t LEFT JOIN stocks s ON s.ticker = t.ticker
+             LEFT JOIN trade_returns r ON r.trade_id = t.trade_id
+             LEFT JOIN stock_status ss ON ss.ticker = t.ticker
+             WHERE ${filter}
+             ORDER BY t.transaction_date DESC LIMIT 1000`, key),
+  ]);
+  if (!p && trades.length === 0) return null;
+  return {
+    id: key,
+    name: p?.full_name ?? trades[0]?.politician_name ?? id,
+    party: p?.party ?? null,
+    state: p?.state ?? null,
+    district: p?.district ?? null,
+    chamber: p?.chamber ?? null,
+    current_member: Boolean(p),
+    committees,
+    stats: Object.fromEntries(stats.map((x) => [x.window, x])),
+    holdings,
+    trades,
+  };
+}
+
 async function summary(db) {
   return db
     .prepare(
@@ -297,6 +383,11 @@ async function handleApiUncached(url, env) {
     } else if (path === "portfolio") body = await portfolio(db, q);
     else if (path === "runs") body = await runs(db, q);
     else if (path === "delisted") body = await delisted(db);
+    else if (path === "common") body = await common(db, q);
+    else if (path.startsWith("politicians/")) {
+      body = await politician(db, decodeURIComponent(path.slice("politicians/".length)));
+      if (!body) return Response.json({ error: "no such politician" }, { status: 404 });
+    }
     else if (path.startsWith("runs/")) {
       body = await run(db, decodeURIComponent(path.slice("runs/".length)), q);
       if (!body) return Response.json({ error: "no runs yet" }, { status: 404 });
