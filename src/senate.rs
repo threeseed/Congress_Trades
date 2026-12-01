@@ -126,7 +126,7 @@ impl<'a> Senate<'a> {
 
     /// Ok(None) when the session expired (403 or the agreement page came back).
     fn get_report_page(&self, url: &str) -> Result<Option<String>> {
-        self.http.pause();
+        self.http.pause("efdsearch.senate.gov");
         let resp = self
             .http
             .client

@@ -67,6 +67,69 @@ pub fn split_sql(sql: &str) -> Vec<String> {
         .collect()
 }
 
+/// Statements inserting trades; rows already loaded are skipped without writing.
+pub fn insert_trades_sql(trades: &[Trade]) -> Vec<String> {
+    let rows: Vec<String> = trades
+        .iter()
+        .map(|t| {
+            format!(
+                "({},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{})",
+                t.chamber.as_str().lit(),
+                t.filing_id.lit(),
+                t.row_num.lit(),
+                t.filing_year.lit(),
+                t.politician_name.lit(),
+                t.state_district.lit(),
+                t.owner.lit(),
+                t.ticker.lit(),
+                t.asset_name.lit(),
+                t.asset_type.lit(),
+                t.transaction_type.lit(),
+                t.is_partial.lit(),
+                t.transaction_date.lit(),
+                t.disclosure_date.lit(),
+                t.amount_min.lit(),
+                t.amount_max.lit(),
+                t.comment.lit(),
+            )
+        })
+        .collect();
+    multi_insert(
+        "INSERT INTO trades (chamber, filing_id, row_num, filing_year, politician_name, state_district, owner, ticker,
+           asset_name, asset_type, transaction_type, is_partial, transaction_date, disclosure_date, amount_min, amount_max, comment)",
+        &rows,
+        "ON CONFLICT (chamber, filing_id, row_num) DO NOTHING",
+    )
+}
+
+fn record_filing_sql(
+    chamber: &str,
+    filing_id: &str,
+    year: Option<i32>,
+    name: &str,
+    outcome: std::result::Result<usize, String>,
+) -> String {
+    let (status, trades, error) = match &outcome {
+        Ok(0) => ("empty", 0, None),
+        Ok(n) => ("loaded", *n as i64, None),
+        Err(e) => ("failed", 0, Some(e.chars().take(500).collect::<String>())),
+    };
+    format!(
+            "INSERT INTO filings (chamber, filing_id, filing_year, politician_name, status, trades, attempts, last_error, processed_at)
+             VALUES ({},{},{},{},{},{},1,{},{})
+             ON CONFLICT (chamber, filing_id) DO UPDATE SET status = excluded.status, trades = excluded.trades,
+               attempts = filings.attempts + 1, last_error = excluded.last_error, processed_at = excluded.processed_at",
+            chamber.lit(),
+            filing_id.lit(),
+            year.lit(),
+            name.lit(),
+            status.lit(),
+            trades.lit(),
+            error.lit(),
+            progress::now().lit()
+        )
+}
+
 impl Db {
     pub fn new(backend: Backend) -> Self {
         Db(backend, Run::default())
@@ -240,7 +303,32 @@ impl Db {
             .collect())
     }
 
+    /// Save one processed filing: its trades and its outcome, in one round trip.
+    pub fn save_filing(
+        &mut self,
+        chamber: &str,
+        filing_id: &str,
+        year: Option<i32>,
+        name: &str,
+        outcome: std::result::Result<&[Trade], String>,
+    ) -> Result<()> {
+        let mut st = match &outcome {
+            Ok(trades) => insert_trades_sql(trades),
+            Err(_) => vec![],
+        };
+        st.push(record_filing_sql(
+            chamber,
+            filing_id,
+            year,
+            name,
+            outcome.map(|t| t.len()),
+        ));
+        self.0.exec(&st)?;
+        Ok(())
+    }
+
     /// Record the outcome of processing one filing (one row write).
+    #[cfg(test)]
     pub fn record_filing(
         &mut self,
         chamber: &str,
@@ -249,61 +337,14 @@ impl Db {
         name: &str,
         outcome: std::result::Result<usize, String>,
     ) -> Result<()> {
-        let (status, trades, error) = match &outcome {
-            Ok(0) => ("empty", 0, None),
-            Ok(n) => ("loaded", *n as i64, None),
-            Err(e) => ("failed", 0, Some(e.chars().take(500).collect::<String>())),
-        };
-        self.0.exec(&[format!(
-            "INSERT INTO filings (chamber, filing_id, filing_year, politician_name, status, trades, attempts, last_error, processed_at)
-             VALUES ({},{},{},{},{},{},1,{},{})
-             ON CONFLICT (chamber, filing_id) DO UPDATE SET status = excluded.status, trades = excluded.trades,
-               attempts = filings.attempts + 1, last_error = excluded.last_error, processed_at = excluded.processed_at",
-            chamber.lit(),
-            filing_id.lit(),
-            year.lit(),
-            name.lit(),
-            status.lit(),
-            trades.lit(),
-            error.lit(),
-            progress::now().lit()
-        )])?;
+        self.0
+            .exec(&[record_filing_sql(chamber, filing_id, year, name, outcome)])?;
         Ok(())
     }
 
     /// Insert trades; rows already loaded are skipped without writing.
     pub fn insert_trades(&mut self, trades: &[Trade]) -> Result<u64> {
-        let rows: Vec<String> = trades
-            .iter()
-            .map(|t| {
-                format!(
-                    "({},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{})",
-                    t.chamber.as_str().lit(),
-                    t.filing_id.lit(),
-                    t.row_num.lit(),
-                    t.filing_year.lit(),
-                    t.politician_name.lit(),
-                    t.state_district.lit(),
-                    t.owner.lit(),
-                    t.ticker.lit(),
-                    t.asset_name.lit(),
-                    t.asset_type.lit(),
-                    t.transaction_type.lit(),
-                    t.is_partial.lit(),
-                    t.transaction_date.lit(),
-                    t.disclosure_date.lit(),
-                    t.amount_min.lit(),
-                    t.amount_max.lit(),
-                    t.comment.lit(),
-                )
-            })
-            .collect();
-        self.0.exec(&multi_insert(
-            "INSERT INTO trades (chamber, filing_id, row_num, filing_year, politician_name, state_district, owner, ticker,
-               asset_name, asset_type, transaction_type, is_partial, transaction_date, disclosure_date, amount_min, amount_max, comment)",
-            &rows,
-            "ON CONFLICT (chamber, filing_id, row_num) DO NOTHING",
-        ))
+        self.0.exec(&insert_trades_sql(trades))
     }
 
     pub fn save_committees(&mut self, d: &Dataset) -> Result<u64> {
@@ -452,14 +493,19 @@ impl Db {
             .collect())
     }
 
-    pub fn priced_tickers(&mut self) -> Result<Vec<String>> {
+    /// Stocks with prices but no look-back snapshots yet.
+    pub fn tickers_without_lookbacks(&mut self) -> Result<Vec<String>> {
         Ok(self
             .0
-            .query("SELECT ticker FROM stocks WHERE last_date IS NOT NULL ORDER BY ticker")?
+            .query(
+                "SELECT s.ticker FROM stocks s WHERE s.last_date IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM stock_price_lookbacks l WHERE l.ticker = s.ticker)",
+            )?
             .iter()
             .filter_map(|r| store::s(r, "ticker"))
             .collect())
     }
+
 
     pub fn delisted_tickers(&mut self) -> Result<HashSet<String>> {
         Ok(self
@@ -959,6 +1005,7 @@ mod tests {
         let tickers = vec!["X".to_string()];
         assert_eq!(d.refresh_lookbacks(&tickers).unwrap(), 25);
         assert_eq!(d.refresh_lookbacks(&tickers).unwrap(), 0);
+        assert!(d.tickers_without_lookbacks().unwrap().is_empty());
         let get = |d: &mut Db, p: &str| {
             one(
                 d,
@@ -1119,6 +1166,22 @@ mod tests {
         d.record_filing("house", "C", Some(2020), "X", Err("timeout".into()))
             .unwrap();
         assert!(d.known_filings("house").unwrap().contains("C")); // gave up after 3
+                                                                  // Trades and outcome are saved together.
+        let t = vec![trade("D", "AAPL", 'P', "2024-01-01")];
+        d.save_filing("house", "D", Some(2024), "X", Ok(&t))
+            .unwrap();
+        assert!(d.known_filings("house").unwrap().contains("D"));
+        assert_eq!(
+            one(
+                &mut d,
+                "SELECT COUNT(*) AS n FROM trades WHERE filing_id = 'D'"
+            )["n"],
+            1
+        );
+        assert_eq!(
+            one(&mut d, "SELECT trades FROM filings WHERE filing_id = 'D'")["trades"],
+            1
+        );
         for _ in 0..4 {
             d.record_filing(
                 "senate",

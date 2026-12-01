@@ -248,7 +248,32 @@ async function summary(db) {
     .first();
 }
 
+// Small per-isolate cache: the data changes once a day, so identical API
+// requests within a couple of minutes are served from memory instead of D1.
+// (Cloudflare's edge cache is not available on *.workers.dev addresses.)
+const CACHE_MS = 2 * 60 * 1000;
+const CACHE_MAX = 300;
+const cache = new Map();
+
 export async function handleApi(url, env) {
+  const cacheable = !url.pathname.startsWith("/api/runs");
+  const key = url.pathname + url.search;
+  if (cacheable) {
+    const hit = cache.get(key);
+    if (hit && Date.now() - hit.at < CACHE_MS) {
+      return new Response(hit.body, { headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=300", "X-Cache": "HIT" } });
+    }
+  }
+  const res = await handleApiUncached(url, env);
+  if (cacheable && res.ok) {
+    const body = await res.clone().text();
+    if (cache.size >= CACHE_MAX) cache.delete(cache.keys().next().value);
+    cache.set(key, { at: Date.now(), body });
+  }
+  return res;
+}
+
+async function handleApiUncached(url, env) {
   const db = env.DB;
   const q = url.searchParams;
   const path = url.pathname.replace(/^\/api\/?/, "");
