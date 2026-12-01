@@ -274,8 +274,7 @@ fn run_house(http: &Http, mut db: Option<&mut Db>, from: i32, to: i32) -> Result
                     } else {
                         loaded += 1;
                     }
-                    emit(db.as_deref_mut(), &trades)?;
-                    Ok(trades.len())
+                    Ok(trades)
                 }
                 Err(e) => {
                     failed += 1;
@@ -287,14 +286,15 @@ fn run_house(http: &Http, mut db: Option<&mut Db>, from: i32, to: i32) -> Result
                     Err(format!("{e:#}"))
                 }
             };
-            if let Some(d) = db.as_deref_mut() {
-                d.record_filing(
+            match db.as_deref_mut() {
+                Some(d) => d.save_filing(
                     "house",
                     &entry.doc_id,
                     Some(entry.year),
                     &entry.name,
-                    outcome,
-                )?;
+                    outcome.as_deref().map_err(Clone::clone),
+                )?,
+                None => emit(None, outcome.as_deref().unwrap_or_default())?,
             }
             if let Some(d) = db.as_deref_mut() {
                 d.tick(&format!("{year} · {} · {}", entry.name, entry.doc_id));
@@ -341,8 +341,7 @@ fn run_senate(http: &Http, mut db: Option<&mut Db>, from: NaiveDate, to: NaiveDa
         let outcome = match progress::guard(|| s.fetch_report(r)) {
             Ok(trades) => {
                 trades_found += trades.len();
-                emit(db.as_deref_mut(), &trades)?;
-                Ok(trades.len())
+                Ok(trades)
             }
             Err(e) => {
                 failed += 1;
@@ -357,10 +356,19 @@ fn run_senate(http: &Http, mut db: Option<&mut Db>, from: NaiveDate, to: NaiveDa
                 Err(format!("{e:#}"))
             }
         };
-        if let Some(d) = db.as_deref_mut() {
-            let name = format!("{} {}", r.first_name, r.last_name);
-            let year = r.date_received.map(|d| chrono::Datelike::year(&d));
-            d.record_filing("senate", &r.report_id, year, &name, outcome)?;
+        match db.as_deref_mut() {
+            Some(d) => {
+                let name = format!("{} {}", r.first_name, r.last_name);
+                let year = r.date_received.map(|d| chrono::Datelike::year(&d));
+                d.save_filing(
+                    "senate",
+                    &r.report_id,
+                    year,
+                    &name,
+                    outcome.as_deref().map_err(Clone::clone),
+                )?;
+            }
+            None => emit(None, outcome.as_deref().unwrap_or_default())?,
         }
         if let Some(d) = db.as_deref_mut() {
             let when = r.date_received.map(|d| d.to_string()).unwrap_or_default();
@@ -437,12 +445,17 @@ fn run_stocks(
     let last = db.last_price_dates()?;
     let (mut updated, mut failed, mut written) = (0, 0, 0);
     let mut missing = Vec::new();
+    let mut changed = Vec::new();
     for t in &tickers {
         progress::check_stop()?;
         let since = last.get(t).copied();
         match progress::guard(|| stocks::fetch(http, t, since)) {
             Ok((info, prices)) => {
-                written += db.save_stock(&info, &prices, since)?;
+                let n = db.save_stock(&info, &prices, since)?;
+                if n > 0 {
+                    changed.push(t.clone());
+                }
+                written += n;
                 updated += 1;
             }
             Err(e) => {
@@ -461,9 +474,12 @@ fn run_stocks(
         ));
     }
     explain_missing(http, db, &missing, sec_user_agent)?;
-    // Upserts only write look-backs whose values changed.
-    let priced = db.priced_tickers()?;
-    let lookbacks = db.refresh_lookbacks(&priced)?;
+    // Look-backs only move when a stock's prices do: refresh those, plus any
+    // stock that has none yet.
+    changed.extend(db.tickers_without_lookbacks()?);
+    changed.sort();
+    changed.dedup();
+    let lookbacks = db.refresh_lookbacks(&changed)?;
     let named = db.backfill_stock_names()?;
     db.tick("look-back snapshots");
     db.log(
