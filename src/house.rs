@@ -83,7 +83,10 @@ pub fn parse_index(text: &str) -> Vec<IndexEntry> {
 pub fn fetch_filing(http: &Http, entry: &IndexEntry) -> Result<Vec<Trade>> {
     let url = format!("{BASE}/ptr-pdfs/{}/{}.pdf", entry.year, entry.doc_id);
     let bytes = http.get_bytes(&url)?;
-    let text = pdf_extract::extract_text_from_mem(&bytes).context("pdf text extraction")?;
+    // pdf-extract can panic on malformed PDFs; turn that into an error for this filing.
+    let text = crate::progress::guard(|| {
+        pdf_extract::extract_text_from_mem(&bytes).context("pdf text extraction")
+    })?;
     Ok(parse_ptr_text(&text, entry))
 }
 
@@ -190,6 +193,7 @@ fn asset_name_from(before: &str) -> Option<String> {
     while words.first().is_some_and(|w| {
         matches!(*w, "SP" | "JT" | "DC")
             || (w.len() == 4
+                && w.is_ascii()
                 && w[..2].chars().all(|c| c.is_ascii_uppercase())
                 && w[2..].chars().all(|c| c.is_ascii_digit()))
     }) {
@@ -254,4 +258,13 @@ mod tests {
         assert_eq!(t[1].row_num, 2);
         assert!(t[1].is_partial && !t[0].is_partial);
     }
+
+    #[test]
+    fn multibyte_words_do_not_panic() {
+        // "€12" and "–ab" are 4 bytes long but start with a 3-byte character.
+        assert_eq!(asset_name_from("€12 Café Holdings"), Some("12 Café Holdings".into()));
+        assert_eq!(asset_name_from("SP –ab Foo"), Some("ab Foo".into()));
+        assert_eq!(asset_name_from("CA11 SP Apple"), Some("Apple".into()));
+    }
+
 }

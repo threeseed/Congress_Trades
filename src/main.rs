@@ -108,7 +108,7 @@ fn main() -> Result<()> {
     let tracked = |f: &dyn Fn(&mut Db) -> Result<()>| -> Result<()> {
         let mut db = db()?;
         db.start_run(&command)?;
-        let result = f(&mut db);
+        let result = progress::guard(|| f(&mut db));
         db.finish_run(&result);
         result
     };
@@ -153,25 +153,25 @@ fn main() -> Result<()> {
                     failed.push(name.to_string());
                 }
             };
-            let r = run_committees(&http, db, "committees");
+            let r = progress::guard(|| run_committees(&http, db, "committees"));
             attempt(db, "committees", r);
             progress::check_stop()?;
-            let r = run_house(&http, Some(db), from_year, today.year());
+            let r = progress::guard(|| run_house(&http, Some(db), from_year, today.year()));
             attempt(db, "house", r);
             progress::check_stop()?;
-            let r = run_senate(&http, Some(db), from, today);
+            let r = progress::guard(|| run_senate(&http, Some(db), from, today));
             attempt(db, "senate", r);
             progress::check_stop()?;
-            let r = run_committees(&http, db, "link politicians");
+            let r = progress::guard(|| run_committees(&http, db, "link politicians"));
             attempt(db, "link politicians", r);
             progress::check_stop()?;
-            let r = run_stocks(&http, db, vec![]);
+            let r = progress::guard(|| run_stocks(&http, db, vec![]));
             attempt(db, "stocks", r);
             progress::check_stop()?;
-            let r = run_holdings(db, today);
+            let r = progress::guard(|| run_holdings(db, today));
             attempt(db, "holdings", r);
             progress::check_stop()?;
-            let r = run_roi(db);
+            let r = progress::guard(|| run_roi(db));
             attempt(db, "roi", r);
             progress::check_stop()?;
             db.end_step("done"); // the last step succeeded unless `attempt` marked it failed
@@ -252,7 +252,7 @@ fn run_house(http: &Http, mut db: Option<&mut Db>, from: i32, to: i32) -> Result
         );
         for entry in todo {
             progress::check_stop()?;
-            match house::fetch_filing(http, entry) {
+            match progress::guard(|| house::fetch_filing(http, entry)) {
                 Ok(trades) => {
                     trades_found += trades.len();
                     loaded += 1;
@@ -309,7 +309,7 @@ fn run_senate(http: &Http, mut db: Option<&mut Db>, from: NaiveDate, to: NaiveDa
     let (mut trades_found, mut failed) = (0, 0);
     for r in todo {
         progress::check_stop()?;
-        match s.fetch_report(r) {
+        match progress::guard(|| s.fetch_report(r)) {
             Ok(trades) => {
                 trades_found += trades.len();
                 emit(db.as_deref_mut(), &trades)?;
@@ -391,7 +391,7 @@ fn run_stocks(http: &Http, db: &mut Db, tickers: Vec<String>) -> Result<()> {
     for t in &tickers {
         progress::check_stop()?;
         let since = last.get(t).copied();
-        match stocks::fetch(http, t, since) {
+        match progress::guard(|| stocks::fetch(http, t, since)) {
             Ok((info, prices)) => {
                 written += db.save_stock(&info, &prices, since)?;
                 updated += 1;
