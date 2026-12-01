@@ -25,5 +25,18 @@ sed -i.bak -E \
   wrangler.jsonc && rm -f wrangler.jsonc.bak
 echo "D1 database $NAME: $ID"
 
+echo "==> Applying migrations"
+# Column additions for databases created before them. "duplicate column" means
+# already applied; "no such table" means a new database (schema.sql creates it).
+grep -vE '^\s*(--|$)' ../schema/migrations.sql | while IFS= read -r stmt; do
+  if ! out="$(npx wrangler d1 execute "$NAME" --remote --command "$stmt" 2>&1)"; then
+    if grep -qiE "duplicate column|no such table" <<<"$out"; then
+      continue
+    fi
+    echo "$out" >&2
+    exit 1
+  fi
+done
+
 echo "==> Applying schema"
 npx wrangler d1 execute "$NAME" --remote --file ../schema/schema.sql >/dev/null
