@@ -83,11 +83,32 @@ pub fn parse_index(text: &str) -> Vec<IndexEntry> {
 pub fn fetch_filing(http: &Http, entry: &IndexEntry) -> Result<Vec<Trade>> {
     let url = format!("{BASE}/ptr-pdfs/{}/{}.pdf", entry.year, entry.doc_id);
     let bytes = http.get_bytes(&url)?;
-    // pdf-extract can panic on malformed PDFs; turn that into an error for this filing.
-    let text = crate::progress::guard(|| {
-        pdf_extract::extract_text_from_mem(&bytes).context("pdf text extraction")
-    })?;
-    Ok(parse_ptr_text(&text, entry))
+    Ok(parse_ptr_text(&extract_pdf_text(&bytes)?, entry))
+}
+
+/// Extract a PDF's text. pdf-extract gives the best layout but panics on some
+/// files (e.g. invalid UTF-16 in a font's text mapping); fall back to lopdf,
+/// which decodes such text leniently.
+pub fn extract_pdf_text(bytes: &[u8]) -> Result<String> {
+    use crate::progress::guard;
+    let primary = guard(|| pdf_extract::extract_text_from_mem(bytes).context("pdf-extract"));
+    match primary {
+        Ok(text) if !text.trim().is_empty() => Ok(text),
+        primary => guard(|| lopdf_text(bytes)).map_err(|fallback| {
+            let first = primary
+                .err()
+                .map_or("no text".to_string(), |e| format!("{e:#}"));
+            anyhow::anyhow!("pdf text extraction failed: {first}; fallback: {fallback:#}")
+        }),
+    }
+}
+
+fn lopdf_text(bytes: &[u8]) -> Result<String> {
+    let doc = lopdf::Document::load_mem(bytes).context("lopdf load")?;
+    let pages: Vec<u32> = doc.get_pages().keys().copied().collect();
+    let text = doc.extract_text(&pages).context("lopdf extract")?;
+    anyhow::ensure!(!text.trim().is_empty(), "lopdf found no text");
+    Ok(text)
 }
 
 static TICKER_RE: LazyLock<Regex> =
@@ -268,5 +289,71 @@ mod tests {
         );
         assert_eq!(asset_name_from("SP –ab Foo"), Some("ab Foo".into()));
         assert_eq!(asset_name_from("CA11 SP Apple"), Some("Apple".into()));
+    }
+
+    /// A one-page PDF with "(AAPL) P 01/02/2024" in Helvetica.
+    fn pdf() -> Vec<u8> {
+        use lopdf::content::{Content, Operation};
+        use lopdf::{dictionary, Document, Object, Stream};
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font =
+            dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" };
+        let font_id = doc.add_object(font);
+        let resources_id =
+            doc.add_object(dictionary! { "Font" => dictionary! { "F1" => font_id } });
+        let content = Content {
+            operations: vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec!["F1".into(), 12.into()]),
+                Operation::new("Td", vec![50.into(), 700.into()]),
+                Operation::new(
+                    "Tj",
+                    vec![Object::string_literal("Apple Inc. (AAPL) P 01/02/2024 X")],
+                ),
+                Operation::new("ET", vec![]),
+            ],
+        };
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
+        let page_id = doc.add_object(
+            dictionary! { "Type" => "Page", "Parent" => pages_id, "Contents" => content_id },
+        );
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1,
+                "Resources" => resources_id, "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog_id);
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn pdf_text_normal() {
+        assert!(extract_pdf_text(&pdf()).unwrap().contains("(AAPL)"));
+    }
+
+    #[test]
+    fn lopdf_fallback_reads_text() {
+        assert!(lopdf_text(&pdf()).unwrap().contains("(AAPL)"));
+        assert!(lopdf_text(b"not a pdf").is_err());
+        assert!(extract_pdf_text(b"not a pdf")
+            .unwrap_err()
+            .to_string()
+            .contains("fallback"));
+    }
+
+    #[test]
+    fn panicking_extractor_is_contained() {
+        let r = crate::progress::guard::<String>(|| {
+            String::from_utf16(&[0xD800]).map_err(anyhow::Error::from)
+        });
+        assert!(r.is_err());
+        let r = crate::progress::guard::<String>(|| Ok(String::from_utf16(&[0xD800]).unwrap()));
+        assert!(r.unwrap_err().to_string().contains("LoneSurrogate"));
     }
 }

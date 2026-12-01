@@ -303,7 +303,7 @@ fn run_senate(http: &Http, mut db: Option<&mut Db>, from: NaiveDate, to: NaiveDa
         }
         None => Default::default(),
     };
-    let s = senate::Senate::connect(http)?;
+    let mut s = senate::Senate::connect(http)?;
     let reports = s.search(from, to)?;
     let todo: Vec<_> = reports
         .iter()

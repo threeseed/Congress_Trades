@@ -21,6 +21,11 @@ pub struct Db(pub Backend, pub Run);
 
 /// A filing that fails this many times is skipped on later runs.
 pub const MAX_FILING_ATTEMPTS: i64 = 3;
+/// Errors from the network or the source site (403s, timeouts, outages) are
+/// always retried; only filings that fail to parse are given up on.
+const TRANSIENT_ERROR_SQL: &str =
+    "last_error LIKE '%HTTP %' OR last_error LIKE '%error sending request%'
+     OR last_error LIKE '%eFD%' OR last_error LIKE '%timed out%' OR last_error LIKE '%connection%'";
 
 /// (trade_id, chamber, politician name, state/district)
 pub type UnlinkedTrade = (i64, String, String, Option<String>);
@@ -205,10 +210,12 @@ impl Db {
             .0
             .query(&format!(
                 "SELECT filing_id FROM filings WHERE chamber = {c}
-                   AND (status IN ('loaded', 'empty') OR attempts >= {max})
+                   AND (status IN ('loaded', 'empty')
+                        OR (attempts >= {max} AND NOT ({transient})))
                  UNION SELECT DISTINCT filing_id FROM trades WHERE chamber = {c}",
                 c = chamber.lit(),
-                max = MAX_FILING_ATTEMPTS
+                max = MAX_FILING_ATTEMPTS,
+                transient = TRANSIENT_ERROR_SQL
             ))?
             .iter()
             .filter_map(|r| store::s(r, "filing_id"))
@@ -937,7 +944,17 @@ mod tests {
         d.record_filing("house", "C", Some(2020), "X", Err("timeout".into()))
             .unwrap();
         assert!(d.known_filings("house").unwrap().contains("C")); // gave up after 3
-        assert!(d.known_filings("senate").unwrap().is_empty());
+        for _ in 0..4 {
+            d.record_filing(
+                "senate",
+                "S",
+                None,
+                "Y",
+                Err("HTTP 403 Forbidden for https://efdsearch.senate.gov/x".into()),
+            )
+            .unwrap();
+        }
+        assert!(!d.known_filings("senate").unwrap().contains("S")); // site errors are always retried
     }
 
     #[test]

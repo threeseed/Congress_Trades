@@ -51,6 +51,11 @@ impl Http {
         unreachable!()
     }
 
+    /// Wait the configured delay between requests (for requests not made via `send`).
+    pub fn pause(&self) {
+        std::thread::sleep(self.delay);
+    }
+
     pub fn get_bytes(&self, url: &str) -> Result<Vec<u8>> {
         Ok(self.send(|c| c.get(url))?.bytes()?.to_vec())
     }
