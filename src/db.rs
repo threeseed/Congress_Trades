@@ -15,6 +15,14 @@ pub const SCHEMA: &str = include_str!("../schema/schema.sql");
 
 pub struct Db(pub Client);
 
+/// libpq's `verify-full` / `verify-ca` (used by PlanetScale connection strings)
+/// are not understood by the Rust driver; certificates are always verified
+/// against the Mozilla roots here, so map them to `require`.
+pub fn normalise_sslmode(url: &str) -> String {
+    url.replace("sslmode=verify-full", "sslmode=require")
+        .replace("sslmode=verify-ca", "sslmode=require")
+}
+
 /// (trade_id, chamber, politician name, state/district)
 pub type UnlinkedTrade = (i64, String, String, Option<String>);
 /// (trade_id, ticker, disclosure or trade date, transaction type)
@@ -24,6 +32,7 @@ impl Db {
     /// Connect with TLS (verified against the Mozilla root store) unless the
     /// URL says `sslmode=disable`.
     pub fn connect(url: &str) -> Result<Self> {
+        let url = &normalise_sslmode(url);
         if url.contains("sslmode=disable") {
             return Ok(Self(Client::connect(url, NoTls)?));
         }
@@ -342,5 +351,21 @@ impl Db {
             ],
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sslmode() {
+        assert_eq!(
+            super::normalise_sslmode(
+                "postgresql://u:p@h.horizon.psdb.cloud:5432/postgres?sslmode=verify-full"
+            ),
+            "postgresql://u:p@h.horizon.psdb.cloud:5432/postgres?sslmode=require"
+        );
+        assert!("postgresql://u:p@h:5432/postgres?sslmode=require"
+            .parse::<postgres::Config>()
+            .is_ok());
     }
 }

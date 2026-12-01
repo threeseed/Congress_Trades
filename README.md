@@ -38,17 +38,21 @@ congress_trades all --from-year 2014          # everything above, in order
 
 ## Deploy to Cloudflare
 
+The database is **PlanetScale Postgres**, created automatically on the first deploy.
+
 ```sh
-DATABASE_URL=postgres://user:pass@host/db ./deploy.sh --run-now
+PLANETSCALE_ORG=my-org ./deploy.sh --run-now
 ```
 
-`deploy.sh` builds the Docker image, deploys a Worker plus a Cloudflare Container (`cloudflare/`), stores `DATABASE_URL` and a generated `RUN_TOKEN` as secrets, and (with `--run-now`) starts the first full run. The pipeline then runs `all` daily at 06:17 UTC.
+`deploy.sh`:
+1. creates the PlanetScale Postgres database `congress-trades` (region `PS_REGION`, default `us-east`) if it does not exist and waits until it is ready;
+2. on the first deploy (or with `ROTATE=1`), creates a database role and stores its connection string as the Worker secret `DATABASE_URL`, never printing it;
+3. creates or updates the Cloudflare **Hyperdrive** config `congress-trades`, which the UI's API uses for pooled access;
+4. builds the Docker image and deploys the Worker plus a Cloudflare Container (`cloudflare/`), sets a generated `RUN_TOKEN`, and (with `--run-now`) starts the first full run.
 
-Requirements: Docker running, Node.js 18+, a Cloudflare account on the Workers Paid plan (Containers), and a PostgreSQL database. The simplest option inside Cloudflare is a **PlanetScale Postgres** database created from the Cloudflare dashboard (Storage & Databases → Hyperdrive → create database), billed through your Cloudflare account; any Postgres reachable from the internet (Neon, Supabase, RDS…) also works. Use its connection string as `DATABASE_URL`.
+The pipeline then runs `all` daily at 06:17 UTC; the container connects to PlanetScale directly with TLS.
 
-The UI's API connects through **Cloudflare Hyperdrive** (pooled, low-latency); `cloudflare/hyperdrive.sh` creates or updates the `congress-trades` Hyperdrive config from `DATABASE_URL` and is run automatically by `deploy.sh` and the GitHub Action. The pipeline container connects to `DATABASE_URL` directly. Set `CLOUDFLARE_API_TOKEN` for non-interactive use; otherwise wrangler opens a browser login.
-
-Database connections use TLS verified against the Mozilla root store; add `?sslmode=disable` to the URL for a local database without TLS.
+Requirements: Docker running, Node.js 18+, `jq`, the [PlanetScale CLI](https://planetscale.com/docs/cli) (`pscale`), a Cloudflare account on the Workers Paid plan (Containers) and a PlanetScale organization. `pscale` uses `PLANETSCALE_SERVICE_TOKEN_ID` / `PLANETSCALE_SERVICE_TOKEN` if set, otherwise `pscale auth login`; wrangler uses `CLOUDFLARE_API_TOKEN` if set, otherwise a browser login.
 
 Manual control (with the printed `RUN_TOKEN`):
 
@@ -59,16 +63,20 @@ curl -H "Authorization: Bearer $RUN_TOKEN" "https://congress-trades.<subdomain>.
 
 ### Deploy from GitHub Actions
 
-`.github/workflows/deploy-cloudflare.yml` deploys on every push to `main` that touches the code, or on demand (Actions → Deploy to Cloudflare → Run workflow, optionally ticking *run_now* to start a full pipeline run). The URL is printed in the log and in the run summary.
+`.github/workflows/deploy-cloudflare.yml` does the same on every push to `main` that touches the code, or on demand (Actions → Deploy to Cloudflare → Run workflow), with options to start a full run (*run_now*), choose the region of a new database, and rotate database credentials. The URL is printed in the log and in the run summary.
 
 Repository secrets (Settings → Secrets and variables → Actions):
 
 | Secret | |
 |---|---|
 | `CLOUDFLARE_API_TOKEN` | Required. Token from the "Edit Cloudflare Workers" template, plus Containers: Edit and Hyperdrive: Edit |
-| `DATABASE_URL` | Required. `postgres://` URL, e.g. a PlanetScale Postgres database created through Cloudflare |
-| `CLOUDFLARE_ACCOUNT_ID` | Only if the token can access more than one account |
+| `PLANETSCALE_ORG` | Required. PlanetScale organization name |
+| `PLANETSCALE_SERVICE_TOKEN_ID` | Required. PlanetScale service token id |
+| `PLANETSCALE_SERVICE_TOKEN` | Required. PlanetScale service token, with the `create_databases` organization permission (and access to the database once created) |
+| `CLOUDFLARE_ACCOUNT_ID` | Only if the Cloudflare token can access more than one account |
 | `RUN_TOKEN` | Optional. Enables the `/run` and `/status` endpoints and the *run_now* option |
+
+For local runs against your own Postgres, set `DATABASE_URL` (add `?sslmode=disable` if it has no TLS).
 
 ## Browsing UI
 

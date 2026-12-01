@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
 # Deploy the Congress Trades pipeline to Cloudflare (Workers + Containers).
 #
-# Requirements: Docker (running), Node.js 18+, a Cloudflare account on the
-# Workers Paid plan (Containers), and a PostgreSQL database reachable from the
-# internet (e.g. Neon, Supabase, RDS). Cloudflare does not host PostgreSQL.
+# The database is PlanetScale Postgres, created on first deploy.
+#
+# Requirements: Docker (running), Node.js 18+, jq, the PlanetScale CLI (pscale),
+# a Cloudflare account on the Workers Paid plan (Containers) and a PlanetScale
+# organization.
 #
 # Usage:
-#   CLOUDFLARE_API_TOKEN=... DATABASE_URL=postgres://... ./deploy.sh [--run-now]
+#   PLANETSCALE_ORG=my-org ./deploy.sh [--run-now]
+#
+# pscale uses PLANETSCALE_SERVICE_TOKEN_ID / PLANETSCALE_SERVICE_TOKEN if set,
+# otherwise `pscale auth login`. PS_REGION picks the region (default us-east).
 #
 # Without CLOUDFLARE_API_TOKEN, wrangler opens a browser to log in.
 # RUN_TOKEN (for the manual /run and /status endpoints) is generated if unset.
@@ -21,13 +26,15 @@ need() { command -v "$1" >/dev/null || { echo "error: $1 is required" >&2; exit 
 need docker
 need npx
 need curl
+need jq
+need pscale
 docker info >/dev/null 2>&1 || { echo "error: Docker is not running" >&2; exit 1; }
 
-if [[ -z "${DATABASE_URL:-}" ]]; then
-  read -rsp "PostgreSQL DATABASE_URL: " DATABASE_URL
-  echo
+[[ -n "${PLANETSCALE_ORG:-}" ]] || read -rp "PlanetScale organization: " PLANETSCALE_ORG
+export PLANETSCALE_ORG
+if [[ -z "${PLANETSCALE_SERVICE_TOKEN:-}" ]] && ! pscale org list >/dev/null 2>&1; then
+  pscale auth login
 fi
-[[ "$DATABASE_URL" == postgres* ]] || { echo "error: DATABASE_URL must be a postgres:// URL" >&2; exit 1; }
 RUN_TOKEN="${RUN_TOKEN:-$(openssl rand -hex 24 2>/dev/null || head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')}"
 
 cd "$CF"
@@ -38,15 +45,25 @@ if [[ -z "${CLOUDFLARE_API_TOKEN:-}" ]] && ! npx wrangler whoami >/dev/null 2>&1
   npx wrangler login
 fi
 
+DB_URL_FILE="$(mktemp)"
+trap 'rm -f "$DB_URL_FILE"' EXIT
+./planetscale.sh "$DB_URL_FILE"
+
 echo "==> Configuring Hyperdrive"
-DATABASE_URL="$DATABASE_URL" ./hyperdrive.sh
+if [[ -s "$DB_URL_FILE" ]]; then
+  DATABASE_URL="$(cat "$DB_URL_FILE")" ./hyperdrive.sh
+else
+  ./hyperdrive.sh
+fi
 
 echo "==> Building container image and deploying Worker"
 DEPLOY_LOG="$(npx wrangler deploy 2>&1 | tee /dev/stderr)"
 URL="$(grep -oE 'https://[a-zA-Z0-9.-]+\.workers\.dev' <<<"$DEPLOY_LOG" | head -1 || true)"
 
 echo "==> Setting secrets"
-printf '%s' "$DATABASE_URL" | npx wrangler secret put DATABASE_URL
+if [[ -s "$DB_URL_FILE" ]]; then
+  npx wrangler secret put DATABASE_URL < "$DB_URL_FILE"
+fi
 printf '%s' "$RUN_TOKEN" | npx wrangler secret put RUN_TOKEN
 
 
