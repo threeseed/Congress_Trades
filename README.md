@@ -1,153 +1,128 @@
-# Congress Trades Project
+# Congress Trades
 
-## Overview
+A Rust ETL pipeline that collects stock trades disclosed by members of the U.S. **House** and **Senate**, links each trader to their **committee assignments**, enriches every stock with **readable details and 10 years of daily prices**, and computes the **ROI since each trade was disclosed**. Everything lands in SQLite: **Cloudflare D1** when deployed, or a local SQLite file for development.
 
-The **Congress Trades Project** is an initiative to scrape stock trade data of U.S. congress members from the [House of Representatives Financial Disclosure website](https://disclosures-clerk.house.gov/FinancialDisclosure). While websites like CapitolTrades already aggregate this information, they do not provide downloadable CSVs, making it difficult to perform detailed data analysis. This project aims to create an ETL pipeline and a PostgreSQL database that captures stock trade information of U.S. politicians for further analysis.
+## Data sources
 
-## Motivation
+| Data | Source |
+|---|---|
+| House trades | Clerk of the House yearly index (`{year}FD.zip`) and electronic PTR PDFs |
+| Senate trades | Senate eFD search (`efdsearch.senate.gov`), electronic PTRs (paper/scanned filings are skipped) |
+| Legislators & committees | [`unitedstates/congress-legislators`](https://github.com/unitedstates/congress-legislators) (current members, committees, subcommittees, memberships) |
+| Stock names & prices | Yahoo Finance chart API (name, exchange, currency, instrument type, daily OHLCV for 10 years) |
 
-The main goals of the project are:
-- Scraping House members' stock trades from publicly available financial disclosures.
-- Populating a PostgreSQL database with this information, including stock prices at the time of trade and future prices (50 and 100 days after).
-- Maintaining an up-to-date record of trades by providing incremental updates to the database.
-- Offering an easy way to analyze this data for financial insights.
+## Build
 
-## Database Schema
-
-The database is designed to store detailed information about each trade, including transaction dates, stock prices, and details about the representative. Below is the table schema used in the database.
-
-### Schema
-
-Directory: `schema/congress_stock_trades_schema.sql`
-
-```sql
-CREATE TABLE congress_stock_trades (
-    record_id SERIAL PRIMARY KEY,   -- Auto-incrementing primary key
-    Year INT NOT NULL,              -- Year of the trade
-    ID BIGINT,                      -- Unique identifier for the trade
-    Representative VARCHAR(255),    -- Name of the representative
-    District VARCHAR(10),           -- District code
-    Transaction_Type CHAR(1),       -- Transaction type (P = Purchase, S = Sale)
-    Ticker VARCHAR(10),             -- Stock ticker symbol
-    Date DATE,                      -- Date of the transaction
-    Notification_Date DATE,         -- Date the transaction was reported
-    Amount NUMERIC(20, 6),          -- Amount involved in the trade
-    Average_Price NUMERIC(20, 6),   -- Average stock price on transaction date
-    Price_in_50_Days NUMERIC(20, 6),-- Stock price 50 days after the transaction
-    Price_in_100_Days NUMERIC(20, 6),-- Stock price 100 days after the transaction
-    Industry VARCHAR(255),          -- Industry of the stock
-    Sector VARCHAR(255)             -- Sector of the stock
-);
-```
-## ETL Scripts
-
-There are three main scripts to create, populate, and maintain the database. Below are the descriptions for each file:
-
-### 1. Initial Insert of Congress Trades
-
-Directory: `initial_insert/congress_stock_trades_initial_insert.py`
-
-This script performs the **initial data load** from the public financial disclosure site and inserts all congressperson stock trades up to the current date into the PostgreSQL database. The steps include:
-
-- **Downloading and extracting** ZIP files containing the unique ids of financial disclosures from the House of Representatives website.
-- **Parsing the disclosures** to extract details such as stock tickers, trade dates, and transaction amounts.
-- **Using the `yfinance` library** to fetch stock prices at the time of the trade and 50 and 100 days after the trade.
-- **Inserting the processed data** into the PostgreSQL database for future analysis.
-
-[Link to the initial insert script](initial_insert/congress_stock_trades_initial_insert.py)
-
-### 2. Incremental Updates to Insert New Trades
-
-Directory: `incremental_update/congress_stock_trades_update.py`
-
-This script performs **incremental updates** by fetching and inserting any new house member trades that have been disclosed since the initial insert. It ensures that the database stays up to date with new information. The steps include:
-
-- **Querying the PostgreSQL database** to get the most recent document IDs for the current year.
-- **Downloading and extracting** new disclosure files that were not part of the initial insert for the current year.
-- **Processing and scraping** the necessary data from the new disclosure files that do not exist in the database, but exist in the updated record of reports.
-- **Inserting the new trades** into the PostgreSQL database.
-
-[Link to the incremental update script](incremental_update/congress_stock_trades_update.py)
-
-### 3. Incremental Updates for Missing Future Stock Prices
-
-Directory: `incremental_update/congress_stock_trades_stock_price_update.py`
-
-This script handles **updating missing stock prices** for trades where future prices (50 days or 100 days after the trade) were not available at the time of the initial insert or trade update. The process includes:
-
-- **Querying the database** to find trades that are missing `Price_in_50_Days` or `Price_in_100_Days`.
-- **Using the `yfinance` library** to fetch the stock prices 50 and 100 days after the trade date.
-- **Updating the PostgreSQL database** with the retrieved future prices.
-
-[Link to the missing future prices update script](incremental_update/congress_stock_trades_stock_price_update.py)
-
-
-# Setup Instructions
-
-Follow these steps to set up the Congress Trades Project on your local machine:
-
-### 1. Install PostgreSQL and Create a Database with the Schema
-
-First, you need to install PostgreSQL and create a database for storing House member stock trades.
-
-- Install PostgreSQL:
-    - On Ubuntu: `sudo apt-get install postgresql postgresql-contrib`
-    - On macOS (using Homebrew): `brew install postgresql`
-    - On Windows: [Download and install PostgreSQL](https://www.postgresql.org/download/windows/).
-
-- After installing PostgreSQL, create a new database:
-
-```bash
-# Access PostgreSQL CLI
-psql -U your_username
-
-# Create the database
-CREATE DATABASE congress_trades;
-
-# Connect to the newly created database
-\c congress_trades;
-
-# Create the table schema by running the SQL schema file
-\i schema/congress_stock_trades_schema.sql
-```
-### 2. Fill in Your Database Information in the Initial Insert, Incremental Update, & Future Share Price Update files
-
-Next, you need to provide your database connection details in the three scripts. Open the script and find the following section:
-
-```python
-conn = psycopg2.connect(
-    host="YOUR_HOST",
-    user="YOUR_USERNAME",
-    password="YOUR_PASSWORD",
-    database="congress_trades"
-)
-```
-### 3. Populate the Database up to the most recent batch of disclosures.
-
-```bash
-#navigate to the directory where your clone is stored
-cd ./initial_insert
-
-#Run insert script with your db information
-python3 congress_stock_trades_initial_insert.py
+```sh
+cargo build --release
 ```
 
-### 4. Periodically run congress_stock_trades_update.py & congress_stock_trades_stock_price_update.py to keep your db up to date.
-```bash
-#navigate to the directory where your clone is stored
-cd ./incremental_update
+## Usage
 
-#Run insert script with your db information
-python3 congress_stock_trades_stock_price_update.py
+```sh
+# Local SQLite file (default congress_trades.sqlite; or set SQLITE_PATH / --sqlite).
+# To write to Cloudflare D1 instead, set D1_ACCOUNT_ID, D1_DATABASE_ID and D1_API_TOKEN.
+
+congress_trades init-db                       # create tables and views (idempotent)
+congress_trades committees                    # legislators, committees, memberships; links trades to politicians
+congress_trades house --from-year 2014        # House PTRs (only filings not yet loaded)
+congress_trades senate --from 2014-01-01      # Senate PTRs (only reports not yet loaded)
+congress_trades committees                    # re-run to link newly loaded trades
+congress_trades stocks                        # details, new daily prices and look-backs for every traded ticker
+congress_trades holdings                      # how long each position was held
+congress_trades roi                           # entry prices for new trades (ROI is the trade_returns view)
+
+congress_trades all --from-year 2014          # everything above, in order
 ```
-# Future Goals
 
-### Senator Trade Information
+`house` and `senate` take `--print` to write JSON lines to stdout instead of the database. `--delay-ms` (default 500) throttles HTTP requests. Re-running any command is safe; it is suitable for a daily cron job.
 
-In the future these files will also aggregate Senator trade information. It is a more challenging task due to the fact that dynamically updated indices of recent trades are not available, requiring a Selenium based approach.
+### Write volume
 
-### Government Grants delegated to Public Companies
+D1 bills per row written, so every step writes only what changed:
 
-In the future I hope to add a scripts to aggregate information about grants given to Public Companies to investigate Representative awareness of government intervention in particular sectors.
+- **Prices:** a new ticker gets its 10-year history once. After that only trading days from the last stored day onward are fetched and written, so a daily run adds about one row per ticker.
+- **Trades, committees, holdings:** rows are inserted if missing and updated only when a value differs. Ended committee memberships and holding periods that no longer apply are deleted individually.
+- **ROI and days held:** these change every day, so they are computed in views (`trade_returns`, `holdings_detail`) from stored entry prices and the latest close, not rewritten.
+- **Look-backs:** the 25 period snapshots per ticker are upserted only when their values change (in practice once per trading day).
 
+Each step logs how many rows it wrote. Re-running a step with no new data writes 0 rows.
 
+## Deploy to Cloudflare
+
+```sh
+D1_API_TOKEN=... ./deploy.sh --run-now
+```
+
+`deploy.sh` (via `cloudflare/d1.sh`) creates the D1 database `congress-trades` on the first deploy and applies the schema. It then builds the Docker image, deploys the Worker plus a Cloudflare Container (`cloudflare/`), stores `D1_API_TOKEN` and a generated `RUN_TOKEN` as secrets, and with `--run-now` starts the first full run. The pipeline then runs `all` daily at 06:17 UTC.
+
+The UI reads D1 through the Worker's `DB` binding. The pipeline container writes through the D1 HTTP API, which is why it needs `D1_API_TOKEN`: a Cloudflare API token with **D1: Edit**.
+
+Requirements: Docker running, Node.js 18+, `jq`, and a Cloudflare account on the Workers Paid plan (Containers). Wrangler uses `CLOUDFLARE_API_TOKEN` if set, otherwise a browser login.
+
+Manual control (with the printed `RUN_TOKEN`):
+
+```sh
+curl -X POST -H "Authorization: Bearer $RUN_TOKEN" "https://congress-trades.<subdomain>.workers.dev/run?cmd=stocks"
+curl -H "Authorization: Bearer $RUN_TOKEN" "https://congress-trades.<subdomain>.workers.dev/status"
+```
+
+### Deploy from GitHub Actions
+
+`.github/workflows/deploy-cloudflare.yml` does the same on every push to `main` that touches the code, or on demand (Actions → Deploy to Cloudflare → Run workflow, optionally ticking *run_now*). The URL is printed in the log and in the run summary.
+
+Repository secrets (Settings → Secrets and variables → Actions):
+
+| Secret | |
+|---|---|
+| `CLOUDFLARE_API_TOKEN` | Required. Token from the "Edit Cloudflare Workers" template, plus Containers: Edit and D1: Edit |
+| `CLOUDFLARE_ACCOUNT_ID` | Recommended. Your Cloudflare account id |
+| `D1_API_TOKEN` | Optional. A narrower token with only D1: Edit for the pipeline container; `CLOUDFLARE_API_TOKEN` is used if unset |
+| `RUN_TOKEN` | Optional. Enables the `/run` and `/status` endpoints and the *run_now* option |
+
+## Browsing UI
+
+The deployed Worker also serves a web UI at its root URL (`cloudflare/public/index.html`, backed by read-only `/api/*` endpoints in `cloudflare/src/api.js`):
+
+- **Most held**: stocks currently held by the most politicians.
+- **Biggest movers**: largest rises or falls over 1w–10y, with who holds or previously held each stock.
+- **Committees**: each committee's most-held stocks, plus members' recent purchases and sales (30 days to 1 year).
+- **Leaderboard**: politicians ranked by size-weighted return since disclosure, for trades disclosed in the last 6 or 12 months or all time.
+- **Recommended portfolio**: stocks the top all-time performers (5+ trades) bought in the last 180 days and still hold, weighted by the buyers' records, recency and 3-month momentum. Mechanical, not investment advice.
+
+Run it locally with a local D1 database:
+
+```sh
+cd cloudflare && npm install
+npx wrangler d1 execute congress-trades --local --file ../schema/schema.sql
+# Point the pipeline at the local D1 file and load data:
+export SQLITE_PATH=$(ls .wrangler/state/v3/d1/miniflare-D1DatabaseObject/[0-9a-f]*.sqlite)
+cargo run --release -- all
+npx wrangler dev --enable-containers=false   # http://localhost:8787
+```
+
+## Schema (`schema/schema.sql`)
+
+| Table / view | Contents |
+|---|---|
+| `trades` | One row per disclosed transaction, both chambers: politician, owner, ticker, asset name/type, P/S/E, transaction & disclosure dates, amount range (min/max), partial-sale flag |
+| `politicians` | Current members (bioguide id, name, chamber, state, district, party) |
+| `committees` | Committees and subcommittees (`parent_code`) |
+| `committee_memberships` | Who sits on which committee, title and rank; `is_leader` = chair/co-chair, `is_ranking` = ranking (minority-lead) member |
+| `stocks` | Ticker, readable name, exchange, currency, instrument type (name falls back to the filing's asset name), latest close |
+| `stock_prices` | Daily open/high/low/close/adj close/volume, up to 10 years; only new days are added |
+| `stock_price_lookbacks` | Price and % change for 1d, 1w, 2w, 1–12m and 1–10y before the latest close |
+| `trade_entry_prices` | Per trade: close on the first trading day on/after disclosure (written once) |
+| `trade_returns` (view) | Per trade: entry price, latest close, `roi_pct`, and `directional_roi_pct` (negated for sales) |
+| `holding_periods` / `holdings_detail` (view) | How long each position was held: purchase and sale paired first-in first-out per politician, owner and ticker. A partial sale pairs with the oldest open purchase and leaves it open; a full sale closes every open purchase. Unsold positions are `is_open` and `days_held` counts up to today; a sale with no earlier purchase on record has `NULL` `days_held` |
+| `stock_roi` (view) | Per stock: first disclosure, trade count, average ROI |
+| `trades_with_committees` (view) | Trades joined with the trader's committee posts |
+
+Committee data covers **current** members only; trades by former members keep a `NULL` `bioguide_id`.
+
+## Tests
+
+```sh
+cargo test
+cargo clippy --all-targets
+```

@@ -1,0 +1,114 @@
+name: Deploy to Cloudflare
+
+# Creates the D1 database (first run), applies the schema, builds the pipeline
+# container and deploys the Worker (UI, API, daily cron), then prints the URL.
+#
+# Repository secrets:
+#   CLOUDFLARE_API_TOKEN   (required) token from the "Edit Cloudflare Workers" template,
+#                          plus "Containers: Edit" and "D1: Edit"
+#   CLOUDFLARE_ACCOUNT_ID  (recommended) your Cloudflare account id
+#   D1_API_TOKEN           (optional) narrower token with only "D1: Edit", given to the
+#                          pipeline container; CLOUDFLARE_API_TOKEN is used if unset
+#   RUN_TOKEN              (optional) bearer token for the /run and /status endpoints
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_now:
+        description: "Start a full pipeline run after deploying (needs RUN_TOKEN)"
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "schema/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "Dockerfile"
+      - "cloudflare/**"
+      - ".github/workflows/deploy-cloudflare.yml"
+
+concurrency:
+  group: deploy-cloudflare
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      url: ${{ steps.deploy.outputs.url }}
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check secrets
+        run: |
+          [ -n "$CLOUDFLARE_API_TOKEN" ] || { echo "::error::Add the CLOUDFLARE_API_TOKEN repository secret"; exit 1; }
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: cloudflare/package-lock.json
+
+      - name: Install wrangler
+        working-directory: cloudflare
+        run: npm ci --no-fund --no-audit
+
+      - name: Create D1 database and apply schema
+        working-directory: cloudflare
+        run: ./d1.sh
+
+      - name: Build container and deploy Worker
+        id: deploy
+        working-directory: cloudflare
+        run: |
+          set -o pipefail
+          npx wrangler deploy 2>&1 | tee deploy.log
+          url=$(grep -oE 'https://[A-Za-z0-9.-]+\.workers\.dev' deploy.log | head -1 || true)
+          if [ -z "$url" ]; then
+            echo "::warning::No workers.dev URL found in the deploy output (custom domain, or workers.dev disabled?)"
+          fi
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      - name: Set Worker secrets
+        working-directory: cloudflare
+        env:
+          D1_API_TOKEN: ${{ secrets.D1_API_TOKEN || secrets.CLOUDFLARE_API_TOKEN }}
+          RUN_TOKEN: ${{ secrets.RUN_TOKEN }}
+        run: |
+          printf '%s' "$D1_API_TOKEN" | npx wrangler secret put D1_API_TOKEN
+          if [ -n "$RUN_TOKEN" ]; then
+            printf '%s' "$RUN_TOKEN" | npx wrangler secret put RUN_TOKEN
+          else
+            echo "::notice::RUN_TOKEN secret not set; /run and /status stay disabled until you add it"
+          fi
+
+      - name: Start a full pipeline run
+        if: inputs.run_now && steps.deploy.outputs.url != ''
+        env:
+          RUN_TOKEN: ${{ secrets.RUN_TOKEN }}
+          URL: ${{ steps.deploy.outputs.url }}
+        run: |
+          [ -n "$RUN_TOKEN" ] || { echo "::error::run_now needs the RUN_TOKEN secret"; exit 1; }
+          curl -fsS -X POST -H "Authorization: Bearer $RUN_TOKEN" "$URL/run?cmd=all"
+
+      - name: Print URL
+        env:
+          URL: ${{ steps.deploy.outputs.url }}
+        run: |
+          echo "Congress Trades is live at: ${URL:-<see the deploy step log>}"
+          {
+            echo "## Deployed to Cloudflare"
+            echo
+            echo "**URL:** ${URL:-see the deploy step log}"
+            echo
+            echo "Database: Cloudflare D1 \`congress-trades\`. The pipeline runs daily at 06:17 UTC."
+          } >> "$GITHUB_STEP_SUMMARY"

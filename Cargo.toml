@@ -1,0 +1,19 @@
+[package]
+name = "congress_trades"
+version = "0.2.0"
+edition = "2021"
+description = "ETL pipeline for U.S. House and Senate stock trade disclosures"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive", "env"] }
+pdf-extract = "0.7"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "cookies", "rustls-tls"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+scraper = "0.20"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+zip = { version = "2", default-features = false, features = ["deflate"] }

@@ -1,0 +1,43 @@
+{
+  // Runs the Congress Trades pipeline in a Cloudflare Container on a daily cron.
+  "name": "congress-trades",
+  "main": "src/index.js",
+  "compatibility_flags": ["nodejs_compat"],
+  // Browsing UI; the Worker handles /api/*, /run and /status first.
+  "assets": {
+    "directory": "public",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*", "/run", "/status"]
+  },
+  "compatibility_date": "2026-11-01",
+  "containers": [
+    {
+      "class_name": "PipelineJob",
+      "image": "../Dockerfile",
+      "image_build_context": "..",
+      "instance_type": "standard-1",
+      "max_instances": 1
+    }
+  ],
+  // Cloudflare D1 database. Ids are filled in by d1.sh (run by deploy.sh and
+  // the GitHub Action), which creates the database on first deploy.
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "congress-trades",
+      "database_id": "00000000-0000-0000-0000-000000000000" // d1-database-id
+    }
+  ],
+  // Passed to the pipeline container, which writes to D1 over its HTTP API.
+  "vars": {
+    "D1_ACCOUNT_ID": "", // d1-account-id
+    "D1_DATABASE_ID": "00000000-0000-0000-0000-000000000000" // d1-database-id
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "JOB", "class_name": "PipelineJob" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["PipelineJob"] }],
+  // Daily at 06:17 UTC.
+  "triggers": { "crons": ["17 6 * * *"] },
+  "observability": { "enabled": true }
+}
