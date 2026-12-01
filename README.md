@@ -46,7 +46,7 @@ D1 bills per row written, so every step writes only what changed:
 - **ROI and days held:** these change every day, so they are computed in views (`trade_returns`, `holdings_detail`) from stored entry prices and the latest close, not rewritten.
 - **Look-backs:** the 25 period snapshots per ticker are upserted only when their values change (in practice once per trading day).
 
-Each step logs how many rows it wrote. Re-running a step with no new data writes 0 rows.
+Each step logs how many rows it wrote. In `all`, a failing step (e.g. a source site being down) is logged and the remaining steps still run; the run is then marked failed with the list of failed steps. Re-running a step with no new data writes 0 rows.
 
 ## Deploy to Cloudflare
 
@@ -89,6 +89,7 @@ The deployed Worker also serves a web UI at its root URL (`cloudflare/public/ind
 - **Committees**: each committee's most-held stocks, plus members' recent purchases and sales (30 days to 1 year).
 - **Leaderboard**: politicians ranked by size-weighted return since disclosure, for trades disclosed in the last 6 or 12 months or all time.
 - **Recommended portfolio**: stocks the top all-time performers (5+ trades) bought in the last 180 days and still hold, weighted by the buyers' records, recency and 3-month momentum. Mechanical, not investment advice.
+- **Status**: progress of the current or a past pipeline run (overall and per-step bars with item counts, what is being processed and an estimated time left) and its logs, filterable to warnings or errors. It refreshes every 5 seconds while a run is going. A run with no progress for 10 minutes is shown as *stalled*.
 
 Run it locally with a local D1 database:
 
@@ -117,6 +118,7 @@ npx wrangler dev --enable-containers=false   # http://localhost:8787
 | `holding_periods` / `holdings_detail` (view) | How long each position was held: purchase and sale paired first-in first-out per politician, owner and ticker. A partial sale pairs with the oldest open purchase and leaves it open; a full sale closes every open purchase. Unsold positions are `is_open` and `days_held` counts up to today; a sale with no earlier purchase on record has `NULL` `days_held` |
 | `stock_roi` (view) | Per stock: first disclosure, trade count, average ROI |
 | `trades_with_committees` (view) | Trades joined with the trader's committee posts |
+| `pipeline_runs` / `pipeline_steps` / `pipeline_logs` | Run history (last 50 runs), per-step progress and log lines for the Status tab. Progress is saved at most every 10 seconds and logs are capped at 5,000 lines per run, to keep writes low |
 
 Committee data covers **current** members only; trades by former members keep a `NULL` `bioguide_id`.
 

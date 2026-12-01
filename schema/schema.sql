@@ -167,3 +167,39 @@ FROM holding_periods h
 LEFT JOIN trades b ON b.trade_id = h.purchase_trade_id
 LEFT JOIN trades s ON s.trade_id = h.sale_trade_id
 LEFT JOIN stocks st ON st.ticker = COALESCE(b.ticker, s.ticker);
+
+-- Pipeline runs, per-step progress and logs (shown on the UI's Status tab).
+CREATE TABLE IF NOT EXISTS pipeline_runs (
+    run_id        INTEGER PRIMARY KEY,
+    command       TEXT NOT NULL,
+    status        TEXT NOT NULL,                  -- running | succeeded | failed
+    started_at    TEXT NOT NULL,                  -- UTC, ISO-8601
+    updated_at    TEXT NOT NULL,                  -- heartbeat while running
+    finished_at   TEXT,
+    current_step  TEXT,
+    errors        INTEGER NOT NULL DEFAULT 0,
+    error         TEXT                            -- failure reason
+);
+
+CREATE TABLE IF NOT EXISTS pipeline_steps (
+    run_id       INTEGER NOT NULL,
+    step         TEXT NOT NULL,
+    position     INTEGER NOT NULL,
+    done         INTEGER NOT NULL DEFAULT 0,
+    total        INTEGER NOT NULL DEFAULT 0,
+    detail       TEXT,
+    status       TEXT NOT NULL,                   -- running | done | failed
+    started_at   TEXT NOT NULL,
+    finished_at  TEXT,
+    PRIMARY KEY (run_id, step)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS pipeline_logs (
+    log_id   INTEGER PRIMARY KEY,
+    run_id   INTEGER NOT NULL,
+    ts       TEXT NOT NULL,
+    level    TEXT NOT NULL,                       -- info | warn | error
+    step     TEXT,
+    message  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pipeline_logs_run_idx ON pipeline_logs (run_id, log_id);
