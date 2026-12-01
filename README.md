@@ -54,7 +54,7 @@ Each step logs how many rows it wrote. In `all`, a failing step (e.g. a source s
 D1_API_TOKEN=... ./deploy.sh --run-now
 ```
 
-`deploy.sh` (via `cloudflare/d1.sh`) creates the D1 database `congress-trades` on the first deploy and applies the schema. It then builds the Docker image, deploys the Worker plus a Cloudflare Container (`cloudflare/`), stores `D1_API_TOKEN` and a generated `RUN_TOKEN` as secrets, and with `--run-now` starts the first full run. The pipeline then runs `all` daily at 06:17 UTC.
+`deploy.sh` (via `cloudflare/d1.sh`) creates the D1 database `congress-trades` on the first deploy and applies the schema. It then builds the Docker image, deploys the Worker plus a Cloudflare Container (`cloudflare/`), stores `D1_API_TOKEN` and a generated `RUN_TOKEN` as secrets, and with `--run-now` starts the first full run. The **initial deploy** (no pipeline run recorded in D1 yet) automatically starts a full run, which you can follow on the Status tab; `--run-now` starts one on later deploys too. The pipeline then runs `all` daily at 06:17 UTC.
 
 The UI reads D1 through the Worker's `DB` binding. The pipeline container writes through the D1 HTTP API, which is why it needs `D1_API_TOKEN`: a Cloudflare API token with **D1: Edit**.
 
@@ -69,7 +69,7 @@ curl -H "Authorization: Bearer $RUN_TOKEN" "https://congress-trades.<subdomain>.
 
 ### Deploy from GitHub Actions
 
-`.github/workflows/deploy-cloudflare.yml` does the same on every push to `main` that touches the code, or on demand (Actions → Deploy to Cloudflare → Run workflow, optionally ticking *run_now*). The URL is printed in the log and in the run summary.
+`.github/workflows/deploy-cloudflare.yml` does the same on every push to `main` that touches the code, or on demand (Actions → Deploy to Cloudflare → Run workflow, optionally ticking *run_now*). Like `deploy.sh`, it starts a full run on the initial deploy; if no `RUN_TOKEN` secret exists it generates one for that run (add your own to use `/run` and `/status`). The URL is printed in the log and in the run summary.
 
 Repository secrets (Settings → Secrets and variables → Actions):
 
