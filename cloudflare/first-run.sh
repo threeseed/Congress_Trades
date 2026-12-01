@@ -2,7 +2,7 @@
 # Start a pipeline run after deploying.
 #
 #   first-run.sh check          prints "yes" if D1 has never recorded a run (initial deploy)
-#   first-run.sh start <url>    POST <url>/run?cmd=all with RUN_TOKEN, retrying while the
+#   first-run.sh start <url>    POST <url>/run?cmd=all, retrying while the
 #                               new deployment comes up
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -17,13 +17,12 @@ case "${1:-}" in
     ;;
   start)
     URL="${2:?usage: first-run.sh start <worker-url>}"
-    : "${RUN_TOKEN:?RUN_TOKEN is required}"
     for attempt in 1 2 3 4 5 6; do
       code="$(curl -sS -o /tmp/first-run.out -w '%{http_code}' -X POST \
-               -H "Authorization: Bearer $RUN_TOKEN" "$URL/run?cmd=all" || echo 000)"
+               "$URL/run?cmd=all" || echo 000)"
       case "$code" in
         202) echo "Started a full pipeline run: $(cat /tmp/first-run.out)"; exit 0 ;;
-        409) echo "A run is already in progress."; exit 0 ;;
+        409|429) echo "Not started: $(cat /tmp/first-run.out)"; exit 0 ;;
       esac
       echo "Attempt $attempt: HTTP $code; retrying in 20s"
       sleep 20
