@@ -5,7 +5,8 @@
 // - GET  /api/*               : public read-only JSON for the browsing UI (public/).
 // - GET  /status             (Authorization: Bearer <RUN_TOKEN>): last run status.
 //
-// Secrets: DATABASE_URL (PostgreSQL connection string), RUN_TOKEN.
+// Bindings: DB (D1). Vars: D1_ACCOUNT_ID, D1_DATABASE_ID.
+// Secrets: D1_API_TOKEN (Cloudflare API token with D1 edit, used by the container), RUN_TOKEN.
 
 import { DurableObject } from "cloudflare:workers";
 import { handleApi } from "./api.js";
@@ -30,7 +31,11 @@ export class PipelineJob extends DurableObject {
     this.ctx.container.start({
       entrypoint: ["/usr/local/bin/congress_trades", cmd],
       enableInternet: true,
-      env: { DATABASE_URL: this.env.DATABASE_URL },
+      env: {
+        D1_ACCOUNT_ID: this.env.D1_ACCOUNT_ID,
+        D1_DATABASE_ID: this.env.D1_DATABASE_ID,
+        D1_API_TOKEN: this.env.D1_API_TOKEN,
+      },
     });
     await this.ctx.container.setInactivityTimeout(MAX_RUNTIME_MS);
     await this.ctx.storage.put("last", { cmd, startedAt, state: "running" });

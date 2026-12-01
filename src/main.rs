@@ -6,9 +6,9 @@ mod holdings;
 mod house;
 mod http;
 mod model;
-mod roi;
 mod senate;
 mod stocks;
+mod store;
 
 use anyhow::Result;
 use chrono::{Datelike, Local, NaiveDate};
@@ -21,9 +21,23 @@ use model::Trade;
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
-    /// PostgreSQL connection string, e.g. postgres://user:pass@localhost/congress
-    #[arg(long, env = "DATABASE_URL", global = true)]
-    database_url: Option<String>,
+    /// Local SQLite database file (development). Ignored when D1 is configured.
+    #[arg(
+        long,
+        env = "SQLITE_PATH",
+        global = true,
+        default_value = "congress_trades.sqlite"
+    )]
+    sqlite: String,
+    /// Cloudflare account id for D1.
+    #[arg(long, env = "D1_ACCOUNT_ID", global = true)]
+    d1_account_id: Option<String>,
+    /// D1 database id. With an account id and token, data goes to D1.
+    #[arg(long, env = "D1_DATABASE_ID", global = true)]
+    d1_database_id: Option<String>,
+    /// Cloudflare API token with D1 edit permission.
+    #[arg(long, env = "D1_API_TOKEN", global = true, hide_env_values = true)]
+    d1_api_token: Option<String>,
     /// Delay between HTTP requests, in milliseconds.
     #[arg(long, default_value_t = 500, global = true)]
     delay_ms: u64,
@@ -56,7 +70,8 @@ enum Cmd {
         #[arg(long)]
         print: bool,
     },
-    /// Fetch names, 10 years of daily prices and look-back snapshots for every traded ticker.
+    /// Fetch names and daily prices (10 years for new tickers, only new days
+    /// otherwise) and refresh look-back snapshots for every traded ticker.
     Stocks {
         /// Only these tickers (default: all tickers seen in trades).
         #[arg(long, value_delimiter = ',')]
@@ -64,7 +79,7 @@ enum Cmd {
     },
     /// Compute how long each position was held (FIFO lot matching).
     Holdings,
-    /// Compute ROI since disclosure for every trade.
+    /// Record entry prices for new trades (ROI since disclosure is computed in the `trade_returns` view).
     Roi,
     /// Run the full pipeline: init-db, committees, house, senate, committees (link), stocks, holdings, roi.
     All {
@@ -77,11 +92,12 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let http = Http::new(cli.delay_ms)?;
     let db = || -> Result<Db> {
-        Db::connect(
-            cli.database_url
-                .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("set DATABASE_URL or --database-url"))?,
-        )
+        Ok(Db(
+            match (&cli.d1_account_id, &cli.d1_database_id, &cli.d1_api_token) {
+                (Some(a), Some(d), Some(t)) => store::Backend::d1(a, d, t)?,
+                _ => store::Backend::sqlite(&cli.sqlite)?,
+            },
+        ))
     };
     let today = Local::now().date_naive();
     match cli.cmd {
@@ -125,7 +141,7 @@ fn main() -> Result<()> {
 fn emit(db: Option<&mut Db>, trades: &[Trade]) -> Result<()> {
     match db {
         Some(db) => {
-            db.insert_trades(trades, &|_| None)?;
+            db.insert_trades(trades)?;
         }
         None => {
             for t in trades {
@@ -202,10 +218,10 @@ fn run_senate(http: &Http, mut db: Option<&mut Db>, from: NaiveDate, to: NaiveDa
 
 fn run_committees(http: &Http, db: &mut Db) -> Result<()> {
     let data = committees::fetch(http)?;
-    db.save_committees(&data)?;
+    let written = db.save_committees(&data)?;
     let leaders = data.memberships.iter().filter(|m| m.is_leader).count();
     eprintln!(
-        "committees: {} politicians, {} committees, {} memberships ({leaders} chairs)",
+        "committees: {} politicians, {} committees, {} memberships ({leaders} chairs); {written} rows written",
         data.politicians.len(),
         data.committees.len(),
         data.memberships.len()
@@ -214,16 +230,18 @@ fn run_committees(http: &Http, db: &mut Db) -> Result<()> {
 }
 
 fn link_politicians(db: &mut Db, pols: &[Politician]) -> Result<()> {
-    let mut linked = 0;
     let unlinked = db.unlinked_trades()?;
-    for (id, chamber, name, sd) in &unlinked {
-        if let Some(p) = committees::match_politician(pols, chamber, name, sd.as_deref()) {
-            db.link_trade(*id, &p.bioguide_id)?;
-            linked += 1;
-        }
-    }
+    let links: Vec<(i64, String)> = unlinked
+        .iter()
+        .filter_map(|(id, chamber, name, sd)| {
+            committees::match_politician(pols, chamber, name, sd.as_deref())
+                .map(|p| (*id, p.bioguide_id.clone()))
+        })
+        .collect();
+    db.link_trades(&links)?;
     eprintln!(
-        "linked {linked}/{} trades to current legislators",
+        "linked {}/{} trades to current legislators",
+        links.len(),
         unlinked.len()
     );
     Ok(())
@@ -235,12 +253,14 @@ fn run_stocks(http: &Http, db: &mut Db, tickers: Vec<String>) -> Result<()> {
     } else {
         tickers
     };
-    let (mut ok, mut failed) = (0, 0);
+    let last = db.last_price_dates()?;
+    let (mut updated, mut failed, mut written) = (Vec::new(), 0, 0);
     for t in &tickers {
-        match stocks::fetch(http, t) {
+        let since = last.get(t).copied();
+        match stocks::fetch(http, t, since) {
             Ok((info, prices)) => {
-                db.save_stock(&info, &prices, &stocks::lookbacks(&prices))?;
-                ok += 1;
+                written += db.save_stock(&info, &prices, since)?;
+                updated.push(t.clone());
             }
             Err(e) => {
                 eprintln!("stock {t}: {e:#}");
@@ -248,32 +268,30 @@ fn run_stocks(http: &Http, db: &mut Db, tickers: Vec<String>) -> Result<()> {
             }
         }
     }
+    // Upserts only write look-backs whose values changed.
+    let priced = db.priced_tickers()?;
+    let lookbacks = db.refresh_lookbacks(&priced)?;
     let named = db.backfill_stock_names()?;
-    eprintln!("stocks: {ok} updated, {failed} failed, {named} names from filings");
+    eprintln!(
+        "stocks: {} updated, {failed} failed; {written} price/detail rows, {lookbacks} look-back rows, {named} names written",
+        updated.len()
+    );
     Ok(())
 }
 
 fn run_holdings(db: &mut Db, today: NaiveDate) -> Result<()> {
     let h = holdings::compute(db.holding_trades()?, today);
-    db.save_holdings(&h, today)?;
+    let written = db.save_holdings(&h)?;
     let open = h.iter().filter(|x| x.is_open).count();
-    eprintln!("holdings: {} periods ({open} still open)", h.len());
+    eprintln!(
+        "holdings: {} periods ({open} still open); {written} rows written",
+        h.len()
+    );
     Ok(())
 }
 
 fn run_roi(db: &mut Db) -> Result<()> {
-    let trades = db.trades_for_roi()?;
-    let (mut done, mut current, mut prices) = (0, String::new(), Vec::new());
-    for (id, ticker, date, tx) in &trades {
-        if *ticker != current {
-            prices = db.prices(ticker)?;
-            current.clone_from(ticker);
-        }
-        if let Some(r) = roi::compute(&prices, *date, *tx) {
-            db.save_return(*id, &r)?;
-            done += 1;
-        }
-    }
-    eprintln!("roi: computed for {done}/{} trades", trades.len());
+    let n = db.record_entry_prices()?;
+    eprintln!("roi: entry prices recorded for {n} new trades");
     Ok(())
 }

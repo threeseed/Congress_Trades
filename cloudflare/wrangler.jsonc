@@ -19,11 +19,20 @@
       "max_instances": 1
     }
   ],
-  // Pooled database access for the UI API. The id is filled in by hyperdrive.sh
-  // (run by deploy.sh and the GitHub Action) from DATABASE_URL.
-  "hyperdrive": [
-    { "binding": "HYPERDRIVE", "id": "00000000000000000000000000000000" } // hyperdrive-id
+  // Cloudflare D1 database. Ids are filled in by d1.sh (run by deploy.sh and
+  // the GitHub Action), which creates the database on first deploy.
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "congress-trades",
+      "database_id": "00000000-0000-0000-0000-000000000000" // d1-database-id
+    }
   ],
+  // Passed to the pipeline container, which writes to D1 over its HTTP API.
+  "vars": {
+    "D1_ACCOUNT_ID": "", // d1-account-id
+    "D1_DATABASE_ID": "00000000-0000-0000-0000-000000000000" // d1-database-id
+  },
   "durable_objects": {
     "bindings": [{ "name": "JOB", "class_name": "PipelineJob" }]
   },

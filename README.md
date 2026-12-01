@@ -1,6 +1,6 @@
 # Congress Trades
 
-A Rust ETL pipeline that collects stock trades disclosed by members of the U.S. **House** and **Senate**, links each trader to their **committee assignments**, enriches every stock with **readable details and 10 years of daily prices**, and computes the **ROI since each trade was disclosed**. Everything lands in PostgreSQL for analysis.
+A Rust ETL pipeline that collects stock trades disclosed by members of the U.S. **House** and **Senate**, links each trader to their **committee assignments**, enriches every stock with **readable details and 10 years of daily prices**, and computes the **ROI since each trade was disclosed**. Everything lands in SQLite: **Cloudflare D1** when deployed, or a local SQLite file for development.
 
 ## Data sources
 
@@ -20,39 +20,45 @@ cargo build --release
 ## Usage
 
 ```sh
-export DATABASE_URL=postgres://user:pass@localhost/congress
+# Local SQLite file (default congress_trades.sqlite; or set SQLITE_PATH / --sqlite).
+# To write to Cloudflare D1 instead, set D1_ACCOUNT_ID, D1_DATABASE_ID and D1_API_TOKEN.
 
 congress_trades init-db                       # create tables and views (idempotent)
 congress_trades committees                    # legislators, committees, memberships; links trades to politicians
 congress_trades house --from-year 2014        # House PTRs (only filings not yet loaded)
 congress_trades senate --from 2014-01-01      # Senate PTRs (only reports not yet loaded)
 congress_trades committees                    # re-run to link newly loaded trades
-congress_trades stocks                        # details, daily prices and look-backs for every traded ticker
+congress_trades stocks                        # details, new daily prices and look-backs for every traded ticker
 congress_trades holdings                      # how long each position was held
-congress_trades roi                           # ROI since disclosure for every trade
+congress_trades roi                           # entry prices for new trades (ROI is the trade_returns view)
 
 congress_trades all --from-year 2014          # everything above, in order
 ```
 
 `house` and `senate` take `--print` to write JSON lines to stdout instead of the database. `--delay-ms` (default 500) throttles HTTP requests. Re-running any command is safe; it is suitable for a daily cron job.
 
+### Write volume
+
+D1 bills per row written, so every step writes only what changed:
+
+- **Prices:** a new ticker gets its 10-year history once. After that only trading days from the last stored day onward are fetched and written, so a daily run adds about one row per ticker.
+- **Trades, committees, holdings:** rows are inserted if missing and updated only when a value differs. Ended committee memberships and holding periods that no longer apply are deleted individually.
+- **ROI and days held:** these change every day, so they are computed in views (`trade_returns`, `holdings_detail`) from stored entry prices and the latest close, not rewritten.
+- **Look-backs:** the 25 period snapshots per ticker are upserted only when their values change (in practice once per trading day).
+
+Each step logs how many rows it wrote. Re-running a step with no new data writes 0 rows.
+
 ## Deploy to Cloudflare
 
-The database is **PlanetScale Postgres**, created automatically on the first deploy.
-
 ```sh
-PLANETSCALE_ORG=my-org ./deploy.sh --run-now
+D1_API_TOKEN=... ./deploy.sh --run-now
 ```
 
-`deploy.sh`:
-1. creates the PlanetScale Postgres database `congress-trades` (region `PS_REGION`, default `us-east`) if it does not exist and waits until it is ready;
-2. on the first deploy (or with `ROTATE=1`), creates a database role and stores its connection string as the Worker secret `DATABASE_URL`, never printing it;
-3. creates or updates the Cloudflare **Hyperdrive** config `congress-trades`, which the UI's API uses for pooled access;
-4. builds the Docker image and deploys the Worker plus a Cloudflare Container (`cloudflare/`), sets a generated `RUN_TOKEN`, and (with `--run-now`) starts the first full run.
+`deploy.sh` (via `cloudflare/d1.sh`) creates the D1 database `congress-trades` on the first deploy and applies the schema. It then builds the Docker image, deploys the Worker plus a Cloudflare Container (`cloudflare/`), stores `D1_API_TOKEN` and a generated `RUN_TOKEN` as secrets, and with `--run-now` starts the first full run. The pipeline then runs `all` daily at 06:17 UTC.
 
-The pipeline then runs `all` daily at 06:17 UTC; the container connects to PlanetScale directly with TLS.
+The UI reads D1 through the Worker's `DB` binding. The pipeline container writes through the D1 HTTP API, which is why it needs `D1_API_TOKEN`: a Cloudflare API token with **D1: Edit**.
 
-Requirements: Docker running, Node.js 18+, `jq`, the [PlanetScale CLI](https://planetscale.com/docs/cli) (`pscale`), a Cloudflare account on the Workers Paid plan (Containers) and a PlanetScale organization. `pscale` uses `PLANETSCALE_SERVICE_TOKEN_ID` / `PLANETSCALE_SERVICE_TOKEN` if set, otherwise `pscale auth login`; wrangler uses `CLOUDFLARE_API_TOKEN` if set, otherwise a browser login.
+Requirements: Docker running, Node.js 18+, `jq`, and a Cloudflare account on the Workers Paid plan (Containers). Wrangler uses `CLOUDFLARE_API_TOKEN` if set, otherwise a browser login.
 
 Manual control (with the printed `RUN_TOKEN`):
 
@@ -63,20 +69,16 @@ curl -H "Authorization: Bearer $RUN_TOKEN" "https://congress-trades.<subdomain>.
 
 ### Deploy from GitHub Actions
 
-`.github/workflows/deploy-cloudflare.yml` does the same on every push to `main` that touches the code, or on demand (Actions → Deploy to Cloudflare → Run workflow), with options to start a full run (*run_now*), choose the region of a new database, and rotate database credentials. The URL is printed in the log and in the run summary.
+`.github/workflows/deploy-cloudflare.yml` does the same on every push to `main` that touches the code, or on demand (Actions → Deploy to Cloudflare → Run workflow, optionally ticking *run_now*). The URL is printed in the log and in the run summary.
 
 Repository secrets (Settings → Secrets and variables → Actions):
 
 | Secret | |
 |---|---|
-| `CLOUDFLARE_API_TOKEN` | Required. Token from the "Edit Cloudflare Workers" template, plus Containers: Edit and Hyperdrive: Edit |
-| `PLANETSCALE_ORG` | Required. PlanetScale organization name |
-| `PLANETSCALE_SERVICE_TOKEN_ID` | Required. PlanetScale service token id |
-| `PLANETSCALE_SERVICE_TOKEN` | Required. PlanetScale service token, with the `create_databases` organization permission (and access to the database once created) |
-| `CLOUDFLARE_ACCOUNT_ID` | Only if the Cloudflare token can access more than one account |
+| `CLOUDFLARE_API_TOKEN` | Required. Token from the "Edit Cloudflare Workers" template, plus Containers: Edit and D1: Edit |
+| `CLOUDFLARE_ACCOUNT_ID` | Recommended. Your Cloudflare account id |
+| `D1_API_TOKEN` | Optional. A narrower token with only D1: Edit for the pipeline container; `CLOUDFLARE_API_TOKEN` is used if unset |
 | `RUN_TOKEN` | Optional. Enables the `/run` and `/status` endpoints and the *run_now* option |
-
-For local runs against your own Postgres, set `DATABASE_URL` (add `?sslmode=disable` if it has no TLS).
 
 ## Browsing UI
 
@@ -88,11 +90,14 @@ The deployed Worker also serves a web UI at its root URL (`cloudflare/public/ind
 - **Leaderboard**: politicians ranked by size-weighted return since disclosure, for trades disclosed in the last 6 or 12 months or all time.
 - **Recommended portfolio**: stocks the top all-time performers (5+ trades) bought in the last 180 days and still hold, weighted by the buyers' records, recency and 3-month momentum. Mechanical, not investment advice.
 
-Run it locally against your database:
+Run it locally with a local D1 database:
 
 ```sh
 cd cloudflare && npm install
-export CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE="postgres://user:pass@localhost/congress"
+npx wrangler d1 execute congress-trades --local --file ../schema/schema.sql
+# Point the pipeline at the local D1 file and load data:
+export SQLITE_PATH=$(ls .wrangler/state/v3/d1/miniflare-D1DatabaseObject/[0-9a-f]*.sqlite)
+cargo run --release -- all
 npx wrangler dev --enable-containers=false   # http://localhost:8787
 ```
 
@@ -104,11 +109,12 @@ npx wrangler dev --enable-containers=false   # http://localhost:8787
 | `politicians` | Current members (bioguide id, name, chamber, state, district, party) |
 | `committees` | Committees and subcommittees (`parent_code`) |
 | `committee_memberships` | Who sits on which committee, title and rank; `is_leader` = chair/co-chair, `is_ranking` = ranking (minority-lead) member |
-| `stocks` | Ticker, readable name, exchange, currency, instrument type (name falls back to the filing's asset name) |
-| `stock_prices` | Daily open/high/low/close/adj close/volume, up to 10 years |
+| `stocks` | Ticker, readable name, exchange, currency, instrument type (name falls back to the filing's asset name), latest close |
+| `stock_prices` | Daily open/high/low/close/adj close/volume, up to 10 years; only new days are added |
 | `stock_price_lookbacks` | Price and % change for 1d, 1w, 2w, 1–12m and 1–10y before the latest close |
-| `trade_returns` | Per trade: close on the first trading day on/after disclosure, latest close, `roi_pct`, and `directional_roi_pct` (negated for sales) |
-| `holding_periods` / `holdings_detail` (view) | How long each position was held: purchase and sale paired first-in first-out per politician, owner and ticker. A partial sale pairs with the oldest open purchase and leaves it open; a full sale closes every open purchase. Unsold positions are `is_open` and counted up to today; a sale with no earlier purchase on record has `NULL` `days_held` |
+| `trade_entry_prices` | Per trade: close on the first trading day on/after disclosure (written once) |
+| `trade_returns` (view) | Per trade: entry price, latest close, `roi_pct`, and `directional_roi_pct` (negated for sales) |
+| `holding_periods` / `holdings_detail` (view) | How long each position was held: purchase and sale paired first-in first-out per politician, owner and ticker. A partial sale pairs with the oldest open purchase and leaves it open; a full sale closes every open purchase. Unsold positions are `is_open` and `days_held` counts up to today; a sale with no earlier purchase on record has `NULL` `days_held` |
 | `stock_roi` (view) | Per stock: first disclosure, trade count, average ROI |
 | `trades_with_committees` (view) | Trades joined with the trader's committee posts |
 

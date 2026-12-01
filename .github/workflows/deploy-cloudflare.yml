@@ -1,31 +1,21 @@
 name: Deploy to Cloudflare
 
-# Provisions a PlanetScale Postgres database, then builds the pipeline container
-# and deploys the Worker (UI, API, daily cron) to Cloudflare and prints the URL.
+# Creates the D1 database (first run), applies the schema, builds the pipeline
+# container and deploys the Worker (UI, API, daily cron), then prints the URL.
 #
 # Repository secrets:
-#   CLOUDFLARE_API_TOKEN          (required) token from the "Edit Cloudflare Workers"
-#                                 template, plus "Containers: Edit" and "Hyperdrive: Edit"
-#   CLOUDFLARE_ACCOUNT_ID         (optional) needed if the token can access several accounts
-#   PLANETSCALE_ORG               (required) PlanetScale organization name
-#   PLANETSCALE_SERVICE_TOKEN_ID  (required) PlanetScale service token id
-#   PLANETSCALE_SERVICE_TOKEN     (required) PlanetScale service token; needs the
-#                                 create_databases org permission and access to the database
-#   RUN_TOKEN                     (optional) bearer token for the /run and /status endpoints
+#   CLOUDFLARE_API_TOKEN   (required) token from the "Edit Cloudflare Workers" template,
+#                          plus "Containers: Edit" and "D1: Edit"
+#   CLOUDFLARE_ACCOUNT_ID  (recommended) your Cloudflare account id
+#   D1_API_TOKEN           (optional) narrower token with only "D1: Edit", given to the
+#                          pipeline container; CLOUDFLARE_API_TOKEN is used if unset
+#   RUN_TOKEN              (optional) bearer token for the /run and /status endpoints
 
 on:
   workflow_dispatch:
     inputs:
       run_now:
         description: "Start a full pipeline run after deploying (needs RUN_TOKEN)"
-        type: boolean
-        default: false
-      region:
-        description: "PlanetScale region, used only when the database is first created"
-        type: string
-        default: us-east
-      rotate_db_credentials:
-        description: "Create new database credentials"
         type: boolean
         default: false
   push:
@@ -49,25 +39,18 @@ permissions:
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
     outputs:
       url: ${{ steps.deploy.outputs.url }}
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-      PLANETSCALE_ORG: ${{ secrets.PLANETSCALE_ORG }}
-      PLANETSCALE_SERVICE_TOKEN_ID: ${{ secrets.PLANETSCALE_SERVICE_TOKEN_ID }}
-      PLANETSCALE_SERVICE_TOKEN: ${{ secrets.PLANETSCALE_SERVICE_TOKEN }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Check secrets
         run: |
-          missing=0
-          for s in CLOUDFLARE_API_TOKEN PLANETSCALE_ORG PLANETSCALE_SERVICE_TOKEN_ID PLANETSCALE_SERVICE_TOKEN; do
-            [ -n "${!s}" ] || { echo "::error::Add the $s repository secret"; missing=1; }
-          done
-          exit $missing
+          [ -n "$CLOUDFLARE_API_TOKEN" ] || { echo "::error::Add the CLOUDFLARE_API_TOKEN repository secret"; exit 1; }
 
       - uses: actions/setup-node@v4
         with:
@@ -79,34 +62,9 @@ jobs:
         working-directory: cloudflare
         run: npm ci --no-fund --no-audit
 
-      - name: Install PlanetScale CLI
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          url=$(gh api repos/planetscale/cli/releases/latest \
-                --jq '.assets[] | select(.name | test("linux_amd64\\.tar\\.gz$")) | .browser_download_url' | head -1)
-          curl -fsSL "$url" | tar -xz -C "$RUNNER_TEMP" pscale
-          sudo install "$RUNNER_TEMP/pscale" /usr/local/bin/pscale
-          pscale version
-
-      - name: Provision PlanetScale Postgres
+      - name: Create D1 database and apply schema
         working-directory: cloudflare
-        env:
-          DB_URL_FILE: ${{ runner.temp }}/database_url
-          PS_REGION: ${{ inputs.region || 'us-east' }}
-          ROTATE: ${{ inputs.rotate_db_credentials && '1' || '0' }}
-        run: ./planetscale.sh "$DB_URL_FILE"
-
-      - name: Configure Hyperdrive
-        working-directory: cloudflare
-        env:
-          DB_URL_FILE: ${{ runner.temp }}/database_url
-        run: |
-          if [ -f "$DB_URL_FILE" ]; then
-            DATABASE_URL="$(cat "$DB_URL_FILE")" ./hyperdrive.sh
-          else
-            ./hyperdrive.sh
-          fi
+        run: ./d1.sh
 
       - name: Build container and deploy Worker
         id: deploy
@@ -123,13 +81,10 @@ jobs:
       - name: Set Worker secrets
         working-directory: cloudflare
         env:
-          DB_URL_FILE: ${{ runner.temp }}/database_url
+          D1_API_TOKEN: ${{ secrets.D1_API_TOKEN || secrets.CLOUDFLARE_API_TOKEN }}
           RUN_TOKEN: ${{ secrets.RUN_TOKEN }}
         run: |
-          if [ -f "$DB_URL_FILE" ]; then
-            npx wrangler secret put DATABASE_URL < "$DB_URL_FILE"
-            rm -f "$DB_URL_FILE"
-          fi
+          printf '%s' "$D1_API_TOKEN" | npx wrangler secret put D1_API_TOKEN
           if [ -n "$RUN_TOKEN" ]; then
             printf '%s' "$RUN_TOKEN" | npx wrangler secret put RUN_TOKEN
           else
@@ -155,6 +110,5 @@ jobs:
             echo
             echo "**URL:** ${URL:-see the deploy step log}"
             echo
-            echo "Database: PlanetScale Postgres \`${PS_DATABASE:-congress-trades}\` (org \`$PLANETSCALE_ORG\`)."
-            echo "The pipeline runs daily at 06:17 UTC."
+            echo "Database: Cloudflare D1 \`congress-trades\`. The pipeline runs daily at 06:17 UTC."
           } >> "$GITHUB_STEP_SUMMARY"

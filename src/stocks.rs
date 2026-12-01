@@ -3,7 +3,7 @@
 
 use crate::http::Http;
 use anyhow::{anyhow, Result};
-use chrono::{DateTime, Days, Months, NaiveDate};
+use chrono::{DateTime, Days, NaiveDate};
 use serde::Deserialize;
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -78,10 +78,24 @@ pub fn yahoo_symbol(ticker: &str) -> String {
     ticker.replace('.', "-")
 }
 
-/// Fetch details and up to 10 years of daily prices.
-pub fn fetch(http: &Http, ticker: &str) -> Result<(StockInfo, Vec<DailyPrice>)> {
+/// Fetch details and daily prices: the full 10 years for a new ticker, or
+/// only the days since `since` (minus a small overlap) for one already stored.
+pub fn fetch(
+    http: &Http,
+    ticker: &str,
+    since: Option<NaiveDate>,
+) -> Result<(StockInfo, Vec<DailyPrice>)> {
+    let range = match since.and_then(|d| d.checked_sub_days(Days::new(5))) {
+        Some(from) => format!(
+            "period1={}&period2={}",
+            from.and_hms_opt(0, 0, 0)
+                .map_or(0, |t| t.and_utc().timestamp()),
+            chrono::Utc::now().timestamp()
+        ),
+        None => "range=10y".to_string(),
+    };
     let url = format!(
-        "https://query1.finance.yahoo.com/v8/finance/chart/{}?range=10y&interval=1d&includeAdjustedClose=true&events=div%2Csplit",
+        "https://query1.finance.yahoo.com/v8/finance/chart/{}?{range}&interval=1d&includeAdjustedClose=true",
         yahoo_symbol(ticker)
     );
     parse_chart(ticker, &http.get_text(&url)?)
@@ -155,75 +169,15 @@ pub fn periods() -> Vec<String> {
     v
 }
 
-/// Date that is `period` before `as_of`.
-pub fn period_start(as_of: NaiveDate, period: &str) -> Option<NaiveDate> {
+/// SQLite `date()` modifier for a look-back period (e.g. `3m` -> `-3 months`).
+pub fn sqlite_modifier(period: &str) -> String {
     let (n, unit) = period.split_at(period.len() - 1);
-    let n: u32 = n.parse().ok()?;
+    let n: u32 = n.parse().unwrap_or(0);
     match unit {
-        "d" => as_of.checked_sub_days(Days::new(n.into())),
-        "w" => as_of.checked_sub_days(Days::new(7 * u64::from(n))),
-        "m" => as_of.checked_sub_months(Months::new(n)),
-        "y" => as_of.checked_sub_months(Months::new(12 * n)),
-        _ => None,
-    }
-}
-
-/// Last trading day on or before `date` (prices sorted ascending).
-pub fn price_on_or_before(prices: &[DailyPrice], date: NaiveDate) -> Option<&DailyPrice> {
-    let i = prices.partition_point(|p| p.date <= date);
-    i.checked_sub(1).map(|i| &prices[i])
-}
-
-/// First trading day on or after `date` (prices sorted ascending).
-pub fn price_on_or_after(prices: &[DailyPrice], date: NaiveDate) -> Option<&DailyPrice> {
-    prices.get(prices.partition_point(|p| p.date < date))
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Lookback {
-    pub period: String,
-    pub as_of: NaiveDate,
-    pub price_date: Option<NaiveDate>,
-    pub close: Option<f64>,
-    pub change_pct: Option<f64>,
-}
-
-/// Price for each look-back period relative to the latest close. Periods that
-/// reach before the available history are left empty rather than clamped.
-pub fn lookbacks(prices: &[DailyPrice]) -> Vec<Lookback> {
-    let Some(latest) = prices.last() else {
-        return vec![];
-    };
-    let first = prices[0].date;
-    periods()
-        .into_iter()
-        .map(|period| {
-            let p = period_start(latest.date, &period)
-                .filter(|d| *d >= first)
-                .and_then(|d| price_on_or_before(prices, d));
-            Lookback {
-                as_of: latest.date,
-                price_date: p.map(|p| p.date),
-                close: p.map(|p| p.close),
-                change_pct: p
-                    .filter(|p| p.close != 0.0)
-                    .map(|p| (latest.close / p.close - 1.0) * 100.0),
-                period,
-            }
-        })
-        .collect()
-}
-
-#[cfg(test)]
-pub(crate) fn px(y: i32, m: u32, d: u32, close: f64) -> DailyPrice {
-    DailyPrice {
-        date: NaiveDate::from_ymd_opt(y, m, d).unwrap(),
-        open: None,
-        high: None,
-        low: None,
-        close,
-        adj_close: None,
-        volume: None,
+        "d" => format!("-{n} days"),
+        "w" => format!("-{} days", 7 * n),
+        "m" => format!("-{n} months"),
+        _ => format!("-{n} years"),
     }
 }
 
@@ -263,29 +217,11 @@ mod tests {
     }
 
     #[test]
-    fn period_dates() {
-        let d = NaiveDate::from_ymd_opt(2024, 3, 31).unwrap();
-        assert_eq!(period_start(d, "1d"), NaiveDate::from_ymd_opt(2024, 3, 30));
-        assert_eq!(period_start(d, "2w"), NaiveDate::from_ymd_opt(2024, 3, 17));
-        assert_eq!(period_start(d, "1m"), NaiveDate::from_ymd_opt(2024, 2, 29));
-        assert_eq!(period_start(d, "10y"), NaiveDate::from_ymd_opt(2014, 3, 31));
-    }
-
-    #[test]
-    fn lookback_values() {
-        // Friday 2024-03-01 .. Monday 2024-03-04; 1d back from Monday is Sunday -> Friday's close.
-        let prices = vec![
-            px(2024, 2, 1, 50.0),
-            px(2024, 3, 1, 80.0),
-            px(2024, 3, 4, 100.0),
-        ];
-        let lb = lookbacks(&prices);
-        let get = |p: &str| lb.iter().find(|l| l.period == p).unwrap();
-        assert_eq!(get("1d").close, Some(80.0));
-        assert!((get("1d").change_pct.unwrap() - 25.0).abs() < 1e-9);
-        assert_eq!(get("1m").close, Some(50.0));
-        assert_eq!(get("1m").change_pct, Some(100.0));
-        assert_eq!(get("1y").close, None);
+    fn modifiers() {
+        assert_eq!(sqlite_modifier("1d"), "-1 days");
+        assert_eq!(sqlite_modifier("2w"), "-14 days");
+        assert_eq!(sqlite_modifier("12m"), "-12 months");
+        assert_eq!(sqlite_modifier("10y"), "-10 years");
     }
 
     #[test]
