@@ -2,11 +2,13 @@
 //
 // - Cron trigger: runs `congress_trades all` daily.
 // - POST /run?cmd=<command>  (Authorization: Bearer <RUN_TOKEN>): run one step now.
+// - GET  /api/*               : public read-only JSON for the browsing UI (public/).
 // - GET  /status             (Authorization: Bearer <RUN_TOKEN>): last run status.
 //
 // Secrets: DATABASE_URL (PostgreSQL connection string), RUN_TOKEN.
 
 import { DurableObject } from "cloudflare:workers";
+import { handleApi } from "./api.js";
 
 const COMMANDS = ["all", "init-db", "committees", "house", "senate", "stocks", "holdings", "roi"];
 const MAX_RUNTIME_MS = 6 * 60 * 60 * 1000;
@@ -59,6 +61,12 @@ export default {
 
   async fetch(request, env) {
     const url = new URL(request.url);
+    if (url.pathname.startsWith("/api/") && request.method === "GET") {
+      return handleApi(url, env);
+    }
+    if (url.pathname !== "/run" && url.pathname !== "/status") {
+      return env.ASSETS.fetch(request);
+    }
     if (!authorised(request, env)) {
       return new Response("unauthorised", { status: 401 });
     }

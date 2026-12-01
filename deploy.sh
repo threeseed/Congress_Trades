@@ -53,7 +53,7 @@ Deployed. The pipeline runs daily at 06:17 UTC.
 
   RUN_TOKEN=$RUN_TOKEN    (keep this; it is not shown again)
 
-Worker URL:       ${URL:-see the wrangler deploy output above}
+Browse the data:  ${URL:-the Worker URL shown in the wrangler deploy output above}
 Run a step now:   curl -X POST -H "Authorization: Bearer \$RUN_TOKEN" "${URL:-<worker-url>}/run?cmd=all"
 Check progress:   curl -H "Authorization: Bearer \$RUN_TOKEN" "${URL:-<worker-url>}/status"
 Logs:             (cd cloudflare && npx wrangler tail)

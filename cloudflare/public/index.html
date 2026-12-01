@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Congress Trades</title>
+<style>
+:root {
+  --bg: #f7f7f5; --surface: #ffffff; --text: #1c1c1a; --muted: #6b6b66; --border: #e3e3de;
+  --accent: #2f5bd3; --up: #157a3c; --down: #b3261e; --chip: #efefea;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #141413; --surface: #1d1d1b; --text: #ececE8; --muted: #9a9a94; --border: #33332f;
+          --accent: #7f9cf5; --up: #5cc486; --down: #f2827a; --chip: #2a2a27; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text);
+       font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+header { padding: 20px 16px 0; max-width: 1180px; margin: 0 auto; }
+h1 { font-size: 22px; margin: 0 0 4px; }
+.sub { color: var(--muted); font-size: 13px; }
+nav { display: flex; gap: 4px; overflow-x: auto; border-bottom: 1px solid var(--border); margin-top: 16px; }
+nav button { background: none; border: 0; border-bottom: 2px solid transparent; color: var(--muted);
+             padding: 10px 12px; font: inherit; cursor: pointer; white-space: nowrap; }
+nav button[aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
+main { max-width: 1180px; margin: 0 auto; padding: 16px; }
+section[hidden] { display: none; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 16px; }
+.card h2 { font-size: 16px; margin: 0 0 4px; }
+.card p.note { color: var(--muted); font-size: 13px; margin: 0 0 12px; }
+.controls { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; align-items: center; }
+.seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.seg button { background: var(--surface); color: var(--muted); border: 0; padding: 6px 12px; font: inherit; cursor: pointer; }
+.seg button[aria-pressed="true"] { background: var(--accent); color: #fff; }
+select, input { background: var(--surface); color: var(--text); border: 1px solid var(--border);
+                border-radius: 8px; padding: 6px 8px; font: inherit; max-width: 100%; }
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 14px; }
+th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+th { color: var(--muted); font-weight: 500; font-size: 12px; text-transform: uppercase; letter-spacing: .03em; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.up { color: var(--up); } .down { color: var(--down); }
+.tk { font-weight: 600; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.nm { color: var(--muted); font-size: 13px; }
+.chip { display: inline-block; background: var(--chip); border-radius: 999px; padding: 1px 8px; margin: 1px 2px 1px 0; font-size: 12px; }
+.chip.lead { background: var(--accent); color: #fff; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 520px), 1fr)); gap: 16px; }
+td.nowrap { white-space: nowrap; }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 16px; }
+.stat { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
+.stat b { display: block; font-size: 20px; font-variant-numeric: tabular-nums; }
+.stat span { color: var(--muted); font-size: 12px; }
+.bar { height: 8px; background: var(--chip); border-radius: 4px; min-width: 80px; }
+.bar > i { display: block; height: 100%; background: var(--accent); border-radius: 4px; }
+.empty, .loading, .error { color: var(--muted); padding: 12px 0; }
+.error { color: var(--down); }
+.clickable { cursor: pointer; } .clickable:hover td { background: var(--chip); }
+.disclaimer { font-size: 12px; color: var(--muted); border-left: 3px solid var(--border); padding-left: 10px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Congress Trades</h1>
+  <div class="sub" id="summary">Stock trades disclosed by members of the U.S. House and Senate.</div>
+  <nav role="tablist">
+    <button role="tab" data-tab="popular" aria-selected="true">Most held</button>
+    <button role="tab" data-tab="movers">Biggest movers</button>
+    <button role="tab" data-tab="committees">Committees</button>
+    <button role="tab" data-tab="leaderboard">Leaderboard</button>
+    <button role="tab" data-tab="portfolio">Recommended portfolio</button>
+  </nav>
+</header>
+<main>
+  <section id="tab-popular">
+    <div class="card">
+      <h2>Most popular stocks currently held</h2>
+      <p class="note">Positions bought and not yet reported as fully sold, counted by distinct politician.</p>
+      <div id="popular"></div>
+    </div>
+  </section>
+
+  <section id="tab-movers" hidden>
+    <div class="card">
+      <h2>Biggest movers</h2>
+      <p class="note">Price change over the period, and the politicians holding (or who previously held) each stock.</p>
+      <div class="controls">
+        <div class="seg" id="mv-dir"><button data-v="up" aria-pressed="true">Up most</button><button data-v="down">Down most</button></div>
+        <div class="seg" id="mv-period">
+          <button data-v="1w">1w</button><button data-v="1m">1m</button><button data-v="3m">3m</button>
+          <button data-v="6m">6m</button><button data-v="1y" aria-pressed="true">1y</button><button data-v="5y">5y</button><button data-v="10y">10y</button>
+        </div>
+      </div>
+      <div id="movers"></div>
+    </div>
+  </section>
+
+  <section id="tab-committees" hidden>
+    <div class="card">
+      <h2>Committees</h2>
+      <p class="note">Pick a committee to see its members' most-held stocks and their recent purchases and sales.</p>
+      <div class="controls">
+        <select id="cm-select" aria-label="Committee"><option value="">All committees (overview)</option></select>
+        <select id="cm-days" aria-label="Recent window">
+          <option value="30">Last 30 days</option><option value="90" selected>Last 90 days</option>
+          <option value="180">Last 180 days</option><option value="365">Last year</option>
+        </select>
+      </div>
+      <div id="committee"></div>
+    </div>
+  </section>
+
+  <section id="tab-leaderboard" hidden>
+    <div class="card">
+      <h2>Most profitable politicians</h2>
+      <p class="note">Return since disclosure of trades disclosed in the window, weighted by trade size. Sales count as wins when the price fell afterwards.</p>
+      <div class="controls">
+        <div class="seg" id="lb-window"><button data-v="6" aria-pressed="true">6 months</button><button data-v="12">12 months</button><button data-v="all">All time</button></div>
+        <label class="nm">Min trades <input id="lb-min" type="number" min="1" max="100" value="3" style="width:64px"></label>
+      </div>
+      <div id="leaderboard"></div>
+    </div>
+  </section>
+
+  <section id="tab-portfolio" hidden>
+    <div class="card">
+      <h2>Recommended portfolio</h2>
+      <p class="note">Stocks the best-performing politicians (all-time, at least 5 trades) bought in the last 180 days and still hold,
+        scored by their track record, how recently they bought, and 3-month price momentum. Stocks down more than 20% over 3 months are excluded.</p>
+      <div id="portfolio"></div>
+      <p class="disclaimer">Built mechanically from public disclosures, which lag trades by up to 45 days. Past returns do not predict future returns. Not investment advice.</p>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+const pct = (v) => v == null ? "—" : `<span class="${v >= 0 ? "up" : "down"}">${v >= 0 ? "+" : ""}${Number(v).toFixed(1)}%</span>`;
+const money = (v) => v == null ? "" : "$" + Number(v).toLocaleString("en-US", { maximumFractionDigits: 0 });
+const range = (a, b) => a == null ? "—" : b == null || b === a ? money(a) + (b == null ? "+" : "") : `${money(a)}–${money(b)}`;
+const date = (d) => d ? String(d).slice(0, 10) : "—";
+const chips = (xs, max = 6) => {
+  const list = (xs || []).filter(Boolean);
+  const more = list.length > max ? `<span class="nm">+${list.length - max} more</span>` : "";
+  return list.slice(0, max).map((x) => `<span class="chip">${esc(x)}</span>`).join("") + more || '<span class="nm">—</span>';
+};
+const stock = (t, n) => `<span class="tk">${esc(t)}</span>${n ? `<div class="nm">${esc(n)}</div>` : ""}`;
+
+async function api(path) {
+  const r = await fetch(path);
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
+  return r.json();
+}
+async function render(el, path, fn) {
+  el.innerHTML = '<div class="loading">Loading…</div>';
+  try {
+    const data = await api(path);
+    el.innerHTML = (Array.isArray(data) && data.length === 0) ? '<div class="empty">No data yet.</div>' : fn(data);
+  } catch (e) {
+    el.innerHTML = `<div class="error">Could not load: ${esc(e.message)}</div>`;
+  }
+}
+function table(head, rows) {
+  return `<div class="table-wrap"><table><thead><tr>${head.map(([h, c]) => `<th class="${c || ""}">${h}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table></div>`;
+}
+function segment(id, onChange) {
+  const el = $(id);
+  el.addEventListener("click", (e) => {
+    const b = e.target.closest("button"); if (!b) return;
+    el.querySelectorAll("button").forEach((x) => x.setAttribute("aria-pressed", x === b));
+    onChange();
+  });
+  return () => el.querySelector('[aria-pressed="true"]').dataset.v;
+}
+
+// Tabs
+const loaded = {};
+const loaders = {};
+function show(tab) {
+  document.querySelectorAll("nav button").forEach((b) => b.setAttribute("aria-selected", b.dataset.tab === tab));
+  document.querySelectorAll("main section").forEach((s) => s.hidden = s.id !== `tab-${tab}`);
+  if (!loaded[tab]) { loaded[tab] = true; loaders[tab](); }
+  history.replaceState(null, "", `#${tab}`);
+}
+document.querySelector("nav").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) show(b.dataset.tab); });
+
+// (a) Most held
+loaders.popular = () => render($("#popular"), "/api/popular?limit=30", (rows) => {
+  const max = Math.max(...rows.map((r) => r.holders));
+  return table([["Stock"], ["Politicians"], ["Holders", "num"], [""], ["Avg days held", "num"], ["1y change", "num"]],
+    rows.map((r) => `<tr><td>${stock(r.ticker, r.name)}</td><td>${chips(r.politicians, 4)}</td>
+      <td class="num">${r.holders}</td><td><div class="bar"><i style="width:${(r.holders / max) * 100}%"></i></div></td>
+      <td class="num">${r.avg_days_held ?? "—"}</td><td class="num">${pct(r.change_1y)}</td></tr>`));
+});
+
+// (b) Movers
+const mvDir = segment("#mv-dir", () => loaders.movers());
+const mvPeriod = segment("#mv-period", () => loaders.movers());
+loaders.movers = () => render($("#movers"), `/api/movers?dir=${mvDir()}&period=${mvPeriod()}&limit=25`, (rows) =>
+  table([["Stock"], ["Change", "num"], ["From", "num"], ["Holding now"], ["Previously held"]],
+    rows.map((r) => `<tr><td>${stock(r.ticker, r.name)}</td><td class="num">${pct(r.change_pct)}</td>
+      <td class="num">$${Number(r.from_price).toFixed(2)}<div class="nm">${date(r.price_date)}</div></td>
+      <td>${chips(r.holding, 4)}</td><td>${chips(r.previously_held, 4)}</td></tr>`)));
+
+// (c) Committees
+let committeeList = [];
+loaders.committees = async () => {
+  try {
+    committeeList = await api("/api/committees");
+    const sel = $("#cm-select");
+    for (const c of committeeList) {
+      const o = document.createElement("option");
+      o.value = c.code; o.textContent = (c.parent_code ? "   ↳ " : "") + c.name;
+      sel.appendChild(o);
+    }
+  } catch (e) { $("#committee").innerHTML = `<div class="error">Could not load: ${esc(e.message)}</div>`; return; }
+  loadCommittee();
+};
+function overview() {
+  const top = committeeList.filter((c) => !c.parent_code);
+  return table([["Committee"], ["Chair"], ["Most held by members"], ["Buys (90d)", "num"], ["Sells (90d)", "num"]],
+    top.map((c) => `<tr class="clickable" data-code="${esc(c.code)}"><td>${esc(c.name)}<div class="nm">${esc(c.chamber)}</div></td>
+      <td>${esc(c.chair || "—")}</td>
+      <td>${c.top_stocks.length ? c.top_stocks.map((s) => `<span class="chip"><span class="tk">${esc(s.ticker)}</span> ${s.holders}</span>`).join("") : '<span class="nm">—</span>'}</td>
+      <td class="num">${c.buys_90d}</td><td class="num">${c.sells_90d}</td></tr>`));
+}
+function tradeRows(rows) {
+  if (!rows.length) return '<div class="empty">None in this window.</div>';
+  return table([["Date"], ["Politician"], ["Stock"], ["Amount", "num"], ["Since", "num"]],
+    rows.map((t) => `<tr><td class="nowrap">${date(t.transaction_date)}</td><td>${esc(t.politician)}</td><td>${stock(t.ticker, t.name)}</td>
+      <td class="num">${range(t.amount_min, t.amount_max)}</td><td class="num">${pct(t.roi_pct)}</td></tr>`));
+}
+function loadCommittee() {
+  const code = $("#cm-select").value;
+  const el = $("#committee");
+  if (!code) { el.innerHTML = committeeList.length ? overview() : '<div class="empty">No data yet.</div>'; return; }
+  render(el, `/api/committees/${encodeURIComponent(code)}?days=${$("#cm-days").value}`, (c) => `
+    <h2 style="margin-top:8px">${esc(c.name)}</h2>
+    <p class="note">${c.members.map((m) => `<span class="chip ${m.is_leader || m.is_ranking ? "lead" : ""}">${esc(m.full_name)}${m.title ? " · " + esc(m.title) : ""}</span>`).join("")}</p>
+    <div class="grid">
+      <div><h2>Most held by members</h2>${c.held.length ? table([["Stock"], ["Holders", "num"], ["Who"]],
+        c.held.map((h) => `<tr><td>${stock(h.ticker, h.name)}</td><td class="num">${h.holders}</td><td>${chips(h.politicians, 3)}</td></tr>`)) : '<div class="empty">No open positions.</div>'}</div>
+      <div><h2>Recent purchases</h2>${tradeRows(c.purchases)}</div>
+      <div><h2>Recent sales</h2>${tradeRows(c.sales)}</div>
+    </div>`);
+}
+$("#cm-select").addEventListener("change", loadCommittee);
+$("#cm-days").addEventListener("change", loadCommittee);
+$("#committee").addEventListener("click", (e) => {
+  const tr = e.target.closest("tr[data-code]"); if (!tr) return;
+  $("#cm-select").value = tr.dataset.code; loadCommittee();
+});
+
+// (d) Leaderboard
+const lbWindow = segment("#lb-window", () => loaders.leaderboard());
+$("#lb-min").addEventListener("change", () => loaders.leaderboard());
+loaders.leaderboard = () => render($("#leaderboard"), `/api/leaderboard?window=${lbWindow()}&min_trades=${$("#lb-min").value}`, (rows) =>
+  table([["#", "num"], ["Politician"], ["Weighted return", "num"], ["Avg return", "num"], ["Win rate", "num"], ["Trades", "num"]],
+    rows.map((r, i) => `<tr><td class="num">${i + 1}</td><td>${esc(r.name)}<div class="nm">${esc([r.party, r.state, r.chamber].filter(Boolean).join(" · "))}</div></td>
+      <td class="num">${pct(r.weighted_roi)}</td><td class="num">${pct(r.avg_roi)}</td>
+      <td class="num">${Math.round(r.win_rate * 100)}%</td><td class="num">${r.trades}</td></tr>`)));
+
+// (e) Portfolio
+loaders.portfolio = () => render($("#portfolio"), "/api/portfolio", (d) => {
+  if (!d.picks.length) return '<div class="empty">Not enough recent purchases by top performers yet.</div>';
+  return `<div class="stats">${d.leaders.slice(0, 4).map((l) => `<div class="stat"><b>${pct(l.weighted_roi)}</b><span>${esc(l.name)} · ${l.trades} trades</span></div>`).join("")}</div>` +
+    table([["Stock"], ["Allocation", "num"], [""], ["Bought by"], ["Last bought"], ["3m momentum", "num"]],
+      d.picks.map((p) => `<tr><td>${stock(p.ticker, p.name)}</td><td class="num">${(p.weight * 100).toFixed(1)}%</td>
+        <td><div class="bar"><i style="width:${p.weight * 100}%"></i></div></td><td>${chips(p.backers, 3)}</td>
+        <td>${date(p.last_bought)}</td><td class="num">${pct(p.momentum_3m)}</td></tr>`));
+});
+
+// Summary line
+api("/api/summary").then((s) => {
+  $("#summary").textContent = `${Number(s.trades).toLocaleString()} trades by ${s.politicians} politicians in ${s.tickers} stocks · latest disclosure ${date(s.latest_disclosure)} · prices as of ${date(s.prices_as_of)}`;
+}).catch(() => {});
+
+const fromHash = () => show((location.hash.slice(1) in loaders) ? location.hash.slice(1) : "popular");
+window.addEventListener("hashchange", fromHash);
+fromHash();
+</script>
+</body>
+</html>

@@ -55,6 +55,24 @@ curl -X POST -H "Authorization: Bearer $RUN_TOKEN" "https://congress-trades.<sub
 curl -H "Authorization: Bearer $RUN_TOKEN" "https://congress-trades.<subdomain>.workers.dev/status"
 ```
 
+## Browsing UI
+
+The deployed Worker also serves a web UI at its root URL (`cloudflare/public/index.html`, backed by read-only `/api/*` endpoints in `cloudflare/src/api.js`):
+
+- **Most held**: stocks currently held by the most politicians.
+- **Biggest movers**: largest rises or falls over 1w–10y, with who holds or previously held each stock.
+- **Committees**: each committee's most-held stocks, plus members' recent purchases and sales (30 days to 1 year).
+- **Leaderboard**: politicians ranked by size-weighted return since disclosure, for trades disclosed in the last 6 or 12 months or all time.
+- **Recommended portfolio**: stocks the top all-time performers (5+ trades) bought in the last 180 days and still hold, weighted by the buyers' records, recency and 3-month momentum. Mechanical, not investment advice.
+
+Run it locally against your database:
+
+```sh
+cd cloudflare && npm install
+echo 'DATABASE_URL="postgres://user:pass@localhost/congress?sslmode=disable"' > .dev.vars
+npx wrangler dev --enable-containers=false   # http://localhost:8787
+```
+
 ## Schema (`schema/schema.sql`)
 
 | Table / view | Contents |

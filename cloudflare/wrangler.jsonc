@@ -2,6 +2,13 @@
   // Runs the Congress Trades pipeline in a Cloudflare Container on a daily cron.
   "name": "congress-trades",
   "main": "src/index.js",
+  "compatibility_flags": ["nodejs_compat"],
+  // Browsing UI; the Worker handles /api/*, /run and /status first.
+  "assets": {
+    "directory": "public",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*", "/run", "/status"]
+  },
   "compatibility_date": "2026-11-01",
   "containers": [
     {

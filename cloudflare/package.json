@@ -4,5 +4,8 @@
   "type": "module",
   "devDependencies": {
     "wrangler": "4.169.1"
+  },
+  "dependencies": {
+    "postgres": "^3.4.7"
   }
 }
