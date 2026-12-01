@@ -20,6 +20,22 @@ pub fn install_signal_handler() {
     });
 }
 
+/// Run `f`, converting a panic into an error so one bad item (e.g. a malformed
+/// PDF) is logged and skipped instead of crashing the whole run.
+pub fn guard<T>(f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(r) => r,
+        Err(p) => {
+            let msg = p
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| p.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".into());
+            Err(anyhow::anyhow!("internal error (panic): {msg}"))
+        }
+    }
+}
+
 pub fn stopping() -> bool {
     STOP.load(Ordering::SeqCst)
 }
@@ -188,6 +204,13 @@ mod tests {
         let st = r.flush_statements();
         assert!(st.iter().any(|s| s.contains("INSERT INTO pipeline_logs")));
         assert!(r.logs.is_empty());
+    }
+
+    #[test]
+    fn panics_become_errors() {
+        let e = guard::<()>(|| panic!("boom")).unwrap_err();
+        assert!(e.to_string().contains("boom"));
+        assert_eq!(guard(|| Ok(5)).unwrap(), 5);
     }
 
     #[test]

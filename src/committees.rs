@@ -210,7 +210,8 @@ pub fn match_politician<'a>(
     let words: Vec<&str> = n.split_whitespace().collect();
     let state = state_district
         .filter(|s| s.len() >= 2)
-        .map(|s| s[..2].to_uppercase());
+        .and_then(|s| s.get(..2))
+        .map(str::to_uppercase);
     let mut cands: Vec<&Politician> = pols
         .iter()
         .filter(|p| p.chamber == chamber)
@@ -297,6 +298,8 @@ mod tests {
         );
         assert!(match_politician(&p, "house", "Bob Smith", None).is_none());
         assert!(match_politician(&p, "senate", "Nancy Pelosi", None).is_none());
+        // Non-ASCII state/district must not panic.
+        assert!(match_politician(&p, "house", "Nancy Pelosi", Some("é1")).is_none());
     }
 
     #[test]

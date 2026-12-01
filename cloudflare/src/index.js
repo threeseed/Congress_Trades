@@ -20,6 +20,7 @@ const KEEPALIVE_MS = 60 * 1000;
 // Interrupted runs (container killed, platform restart, redeploy) are resumed.
 // Every step skips work already saved, so a resumed run continues where it stopped.
 const MAX_RESUMES = 3;
+const RESUME_DELAY_MS = 30 * 1000;
 // Minimum gap after the last run before the public /run starts another.
 const RUN_COOLDOWN_MS = 10 * 60 * 1000;
 
@@ -33,7 +34,8 @@ export class PipelineJob extends DurableObject {
       });
     }
     const cmd = url.searchParams.get("cmd") ?? "all";
-    if (this.ctx.container.running) {
+    const current = await this.ctx.storage.get("last");
+    if (this.ctx.container.running || current?.state === "resuming") {
       return Response.json({ error: "a run is already in progress" }, { status: 409 });
     }
     // /run is public: allow a manual start only after a cooldown since the last run.
@@ -73,6 +75,22 @@ export class PipelineJob extends DurableObject {
 
   // Keep-alive loop: re-arm while the container runs; handle its exit otherwise.
   async alarm() {
+    const pending = await this.ctx.storage.get("last");
+    if (pending?.state === "resuming" && !this.ctx.container.running) {
+      try {
+        await this.launch(pending.cmd, pending.resumes);
+      } catch (e) {
+        // The old container may still be shutting down: try again shortly.
+        const tries = (pending.startTries ?? 0) + 1;
+        if (tries <= 10) {
+          await this.ctx.storage.put("last", { ...pending, startTries: tries, error: String(e) });
+          await this.ctx.storage.setAlarm(Date.now() + RESUME_DELAY_MS);
+        } else {
+          await this.ctx.storage.put("last", { ...pending, state: "failed", error: `could not restart: ${e}` });
+        }
+      }
+      return;
+    }
     if (this.ctx.container.running) {
       const started = Date.parse((await this.ctx.storage.get("last"))?.startedAt ?? 0);
       if (Date.now() - started > MAX_RUNTIME_MS) {
@@ -106,7 +124,9 @@ export class PipelineJob extends DurableObject {
       ).bind(`interrupted: container stopped${error ? " (" + error + ")" : ""}`, run.run_id).run().catch(() => {});
     }
     if (interrupted && last.resumes < MAX_RESUMES) {
-      await this.launch(last.cmd, last.resumes + 1);
+      // Resume from the alarm after a pause, once the old container is gone.
+      await this.ctx.storage.put("last", { ...last, state: "resuming", resumes: last.resumes + 1, error, finishedAt });
+      await this.ctx.storage.setAlarm(Date.now() + RESUME_DELAY_MS);
     }
   }
 }
