@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       run_now:
-        description: "Start a full pipeline run after deploying (needs RUN_TOKEN)"
+        description: "Start a full pipeline run after deploying (always done on the initial deploy; needs RUN_TOKEN otherwise)"
         type: boolean
         default: false
   push:
@@ -78,31 +78,49 @@ jobs:
           fi
           echo "url=$url" >> "$GITHUB_OUTPUT"
 
+      - name: Check for initial deploy
+        id: first
+        working-directory: cloudflare
+        run: echo "initial=$(./first-run.sh check)" >> "$GITHUB_OUTPUT"
+
       - name: Set Worker secrets
+        id: secrets
         working-directory: cloudflare
         env:
           D1_API_TOKEN: ${{ secrets.D1_API_TOKEN || secrets.CLOUDFLARE_API_TOKEN }}
           RUN_TOKEN: ${{ secrets.RUN_TOKEN }}
+          INITIAL: ${{ steps.first.outputs.initial }}
         run: |
           printf '%s' "$D1_API_TOKEN" | npx wrangler secret put D1_API_TOKEN
+          if [ -z "$RUN_TOKEN" ] && [ "$INITIAL" = "yes" ]; then
+            # No RUN_TOKEN secret: create one so the initial run can be started.
+            RUN_TOKEN=$(openssl rand -hex 24)
+            echo "::add-mask::$RUN_TOKEN"
+            echo "::notice::Generated a RUN_TOKEN for the initial run. Add your own RUN_TOKEN secret to use /run and /status yourself."
+          fi
           if [ -n "$RUN_TOKEN" ]; then
             printf '%s' "$RUN_TOKEN" | npx wrangler secret put RUN_TOKEN
+            echo "run_token=$RUN_TOKEN" >> "$GITHUB_OUTPUT"
           else
             echo "::notice::RUN_TOKEN secret not set; /run and /status stay disabled until you add it"
           fi
 
       - name: Start a full pipeline run
-        if: inputs.run_now && steps.deploy.outputs.url != ''
+        if: (steps.first.outputs.initial == 'yes' || inputs.run_now) && steps.deploy.outputs.url != ''
+        working-directory: cloudflare
         env:
-          RUN_TOKEN: ${{ secrets.RUN_TOKEN }}
+          RUN_TOKEN: ${{ steps.secrets.outputs.run_token }}
           URL: ${{ steps.deploy.outputs.url }}
+          REASON: ${{ steps.first.outputs.initial == 'yes' && 'initial deploy' || 'run_now requested' }}
         run: |
           [ -n "$RUN_TOKEN" ] || { echo "::error::run_now needs the RUN_TOKEN secret"; exit 1; }
-          curl -fsS -X POST -H "Authorization: Bearer $RUN_TOKEN" "$URL/run?cmd=all"
+          echo "Starting a full run ($REASON); follow it on the Status tab: $URL/#status"
+          ./first-run.sh start "$URL"
 
       - name: Print URL
         env:
           URL: ${{ steps.deploy.outputs.url }}
+          INITIAL: ${{ steps.first.outputs.initial }}
         run: |
           echo "Congress Trades is live at: ${URL:-<see the deploy step log>}"
           {
@@ -111,4 +129,5 @@ jobs:
             echo "**URL:** ${URL:-see the deploy step log}"
             echo
             echo "Database: Cloudflare D1 \`congress-trades\`. The pipeline runs daily at 06:17 UTC."
+            if [ "$INITIAL" = "yes" ]; then echo; echo "Initial deploy: a full run was started. Progress: ${URL}/#status"; fi
           } >> "$GITHUB_STEP_SUMMARY"

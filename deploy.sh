@@ -8,6 +8,9 @@
 # Usage:
 #   D1_API_TOKEN=... ./deploy.sh [--run-now]
 #
+# The initial deploy (no pipeline run recorded yet) always starts a full run;
+# --run-now starts one on later deploys too.
+#
 # D1_API_TOKEN: Cloudflare API token with "D1: Edit", used by the pipeline
 # container to write to D1 (prompted for if unset; kept from a previous deploy
 # if left empty). Wrangler uses CLOUDFLARE_API_TOKEN if set, otherwise a
@@ -61,9 +64,8 @@ Check progress:   curl -H "Authorization: Bearer \$RUN_TOKEN" "${URL:-<worker-ur
 Logs:             (cd cloudflare && npx wrangler tail)
 MSG
 
-if $RUN_NOW; then
+if [[ "$(./first-run.sh check)" == "yes" ]] || $RUN_NOW; then
   [[ -n "$URL" ]] || read -rp "Worker URL: " URL
-  echo "==> Starting first full run"
-  curl -fsS -X POST -H "Authorization: Bearer $RUN_TOKEN" "$URL/run?cmd=all"
-  echo
+  echo "==> Starting a full pipeline run (follow it at $URL/#status)"
+  RUN_TOKEN="$RUN_TOKEN" ./first-run.sh start "$URL"
 fi
