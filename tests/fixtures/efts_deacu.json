@@ -1,0 +1,97 @@
+{
+ "hits": {
+  "total": {
+   "value": 57,
+   "relation": "eq"
+  },
+  "hits": [
+   {
+    "_id": "0001354457-20-000158:deacu-form25.txt",
+    "_source": {
+     "ciks": [
+      "0001772757",
+      "0001354457"
+     ],
+     "display_names": [
+      "Diamond Eagle Acquisition Corp. \\ DE  (CIK 0001772757)",
+      "The Nasdaq Stock Market LLC  (CIK 0001354457)"
+     ],
+     "root_forms": [
+      "25-NSE"
+     ],
+     "file_date": "2020-04-23",
+     "form": "25-NSE",
+     "adsh": "0001354457-20-000158",
+     "items": []
+    }
+   },
+   {
+    "_id": "0001144204-19-025917:tv521448_ex99-1.htm",
+    "_source": {
+     "ciks": [
+      "0001772757"
+     ],
+     "display_names": [
+      "Diamond Eagle Acquisition Corp. \\ DE  (CIK 0001772757)"
+     ],
+     "root_forms": [
+      "8-K"
+     ],
+     "file_date": "2019-05-14",
+     "form": "8-K",
+     "adsh": "0001144204-19-025917",
+     "items": [
+      "1.01",
+      "3.02",
+      "5.02",
+      "5.03",
+      "8.01",
+      "9.01"
+     ]
+    }
+   },
+   {
+    "_id": "0001144204-19-033218:tv524624_ex99-1.htm",
+    "_source": {
+     "ciks": [
+      "0001772757"
+     ],
+     "display_names": [
+      "Diamond Eagle Acquisition Corp. \\ DE  (CIK 0001772757)"
+     ],
+     "root_forms": [
+      "8-K"
+     ],
+     "file_date": "2019-07-01",
+     "form": "8-K",
+     "adsh": "0001144204-19-033218",
+     "items": [
+      "8.01",
+      "9.01"
+     ]
+    }
+   },
+   {
+    "_id": "0001144204-19-033218:tv524624_8k.htm",
+    "_source": {
+     "ciks": [
+      "0001772757"
+     ],
+     "display_names": [
+      "Diamond Eagle Acquisition Corp. \\ DE  (CIK 0001772757)"
+     ],
+     "root_forms": [
+      "8-K"
+     ],
+     "file_date": "2019-07-01",
+     "form": "8-K",
+     "adsh": "0001144204-19-033218",
+     "items": [
+      "8.01",
+      "9.01"
+     ]
+    }
+   }
+  ]
+ }
+}

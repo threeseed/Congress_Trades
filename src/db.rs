@@ -443,6 +443,61 @@ impl Db {
             .collect())
     }
 
+    pub fn delisted_tickers(&mut self) -> Result<HashSet<String>> {
+        Ok(self
+            .0
+            .query("SELECT ticker FROM stock_status WHERE status = 'delisted'")?
+            .iter()
+            .filter_map(|r| store::s(r, "ticker"))
+            .collect())
+    }
+
+    /// Of `tickers`, those with no status or one older than `max_age_days`.
+    pub fn tickers_needing_status(
+        &mut self,
+        tickers: &[String],
+        max_age_days: i64,
+    ) -> Result<Vec<String>> {
+        let fresh: HashSet<String> = self
+            .0
+            .query(&format!(
+                "SELECT ticker FROM stock_status WHERE checked_at >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-{max_age_days} days')"
+            ))?
+            .iter()
+            .filter_map(|r| store::s(r, "ticker"))
+            .collect();
+        Ok(tickers
+            .iter()
+            .filter(|t| !fresh.contains(*t))
+            .cloned()
+            .collect())
+    }
+
+    pub fn save_stock_status(
+        &mut self,
+        ticker: &str,
+        d: &crate::edgar::Disappearance,
+    ) -> Result<u64> {
+        self.0.exec(&[format!(
+            "INSERT INTO stock_status (ticker, status, delisted_date, reason_code, reason, issuer_name, successor_name, cik, source_url, checked_at)
+             VALUES ({},{},{},{},{},{},{},{},{},{})
+             ON CONFLICT (ticker) DO UPDATE SET status = excluded.status, delisted_date = excluded.delisted_date,
+               reason_code = excluded.reason_code, reason = excluded.reason, issuer_name = excluded.issuer_name,
+               successor_name = excluded.successor_name, cik = excluded.cik, source_url = excluded.source_url,
+               checked_at = excluded.checked_at",
+            ticker.lit(),
+            d.status.lit(),
+            d.delisted_date.lit(),
+            d.reason_code.lit(),
+            d.reason.lit(),
+            d.issuer_name.lit(),
+            d.successor_name.lit(),
+            d.cik.lit(),
+            d.source_url.lit(),
+            progress::now().lit()
+        )])
+    }
+
     /// Latest stored trading day per ticker.
     pub fn last_price_dates(&mut self) -> Result<HashMap<String, NaiveDate>> {
         Ok(self
@@ -955,6 +1010,26 @@ mod tests {
             .unwrap();
         }
         assert!(!d.known_filings("senate").unwrap().contains("S")); // site errors are always retried
+    }
+
+    #[test]
+    fn stock_status_lifecycle() {
+        let mut d = db();
+        let t = vec!["DEACU".to_string(), "ZZZ".to_string()];
+        assert_eq!(d.tickers_needing_status(&t, 30).unwrap(), t);
+        let dis = crate::edgar::Disappearance {
+            status: "delisted".into(),
+            delisted_date: NaiveDate::from_ymd_opt(2020, 4, 23),
+            reason_code: Some("spac_merger".into()),
+            reason: "Delisted 2020-04-23: ...".into(),
+            ..Default::default()
+        };
+        d.save_stock_status("DEACU", &dis).unwrap();
+        assert_eq!(
+            d.tickers_needing_status(&t, 30).unwrap(),
+            vec!["ZZZ".to_string()]
+        );
+        assert!(d.delisted_tickers().unwrap().contains("DEACU"));
     }
 
     #[test]

@@ -49,6 +49,8 @@ URL="$(grep -oE 'https://[a-zA-Z0-9.-]+\.workers\.dev' <<<"$DEPLOY_LOG" | head -
 
 echo "==> Setting secrets"
 [[ -n "$D1_API_TOKEN" ]] && printf '%s' "$D1_API_TOKEN" | npx wrangler secret put D1_API_TOKEN
+# Optional: contact for SEC EDGAR lookups of delisted stocks, e.g. "Congress Trades you@example.com".
+[[ -n "${SEC_USER_AGENT:-}" ]] && printf '%s' "$SEC_USER_AGENT" | npx wrangler secret put SEC_USER_AGENT
 
 cat <<MSG
 

@@ -116,6 +116,7 @@ npx wrangler dev --enable-containers=false   # http://localhost:8787
 | `trade_entry_prices` | Per trade: close on the first trading day on/after disclosure (written once) |
 | `trade_returns` (view) | Per trade: entry price, latest close, `roi_pct`, and `directional_roi_pct` (negated for sales) |
 | `holding_periods` / `holdings_detail` (view) | How long each position was held: purchase and sale paired first-in first-out per politician, owner and ticker. A partial sale pairs with the oldest open purchase and leaves it open; a full sale closes every open purchase. Unsold positions are `is_open` and `days_held` counts up to today; a sale with no earlier purchase on record has `NULL` `days_held` |
+| `stock_status` | For traded tickers with no price data: what SEC EDGAR says happened (delisting date, SPAC merger / merger / bankruptcy / listing failure / deregistration, successor company, link to the Form 25). Looked up at most monthly; delisted tickers are no longer requested from Yahoo. Needs `SEC_USER_AGENT` (a contact email, per SEC fair-access rules). Open positions in delisted stocks count days held up to the delisting date |
 | `stock_roi` (view) | Per stock: first disclosure, trade count, average ROI |
 | `trades_with_committees` (view) | Trades joined with the trader's committee posts |
 | `pipeline_runs` / `pipeline_steps` / `pipeline_logs` | Run history (last 50 runs), per-step progress and log lines for the Status tab. Progress is saved at most every 10 seconds and logs are capped at 5,000 lines per run, to keep writes low |

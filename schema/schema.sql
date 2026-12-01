@@ -156,7 +156,12 @@ JOIN committees c ON c.code = m.committee_code;
 DROP VIEW IF EXISTS holdings_detail;
 CREATE VIEW holdings_detail AS
 SELECT h.*,
-       CAST(julianday(CASE WHEN h.is_open THEN date('now') ELSE h.sale_date END)
+       -- Open positions count to today, or to the delisting date if the stock was delisted.
+       CAST(julianday(CASE WHEN h.is_open
+                           THEN COALESCE((SELECT x.delisted_date FROM stock_status x
+                                          WHERE x.ticker = COALESCE(b.ticker, s.ticker) AND x.status = 'delisted'
+                                            AND x.delisted_date >= h.purchase_date), date('now'))
+                           ELSE h.sale_date END)
             - julianday(h.purchase_date) AS INTEGER)  AS days_held,
        COALESCE(b.politician_name, s.politician_name) AS politician_name,
        COALESCE(b.bioguide_id, s.bioguide_id)         AS bioguide_id,
@@ -218,4 +223,18 @@ CREATE TABLE IF NOT EXISTS filings (
     last_error       TEXT,
     processed_at     TEXT NOT NULL,
     PRIMARY KEY (chamber, filing_id)
+) WITHOUT ROWID;
+
+-- Why a ticker has no price data (delisted, merged, bankrupt...), from SEC EDGAR.
+CREATE TABLE IF NOT EXISTS stock_status (
+    ticker          TEXT PRIMARY KEY,
+    status          TEXT NOT NULL,                -- delisted | unknown
+    delisted_date   TEXT,
+    reason_code     TEXT,                         -- spac_merger | merger | bankruptcy | listing_failure | deregistered | delisted
+    reason          TEXT,                         -- human-readable explanation
+    issuer_name     TEXT,
+    successor_name  TEXT,                         -- name the company files under afterwards
+    cik             TEXT,
+    source_url      TEXT,                         -- the Form 25 on EDGAR
+    checked_at      TEXT NOT NULL
 ) WITHOUT ROWID;
