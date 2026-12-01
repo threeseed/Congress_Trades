@@ -5,9 +5,12 @@ name: Deploy to Cloudflare
 #
 # Repository secrets:
 #   CLOUDFLARE_API_TOKEN   (required) API token using the "Edit Cloudflare Workers"
-#                          template, plus "Containers: Edit"
+#                          template, plus "Containers: Edit" and "Hyperdrive: Edit"
 #   CLOUDFLARE_ACCOUNT_ID  (optional) needed if the token can access several accounts
-#   DATABASE_URL           (required) postgres:// URL of a PostgreSQL database reachable from the internet
+#   DATABASE_URL           (required) postgres:// URL of the database, e.g. a PlanetScale
+#                          Postgres database created through Cloudflare, or any Postgres
+#                          reachable from the internet. The UI reaches it through
+#                          Hyperdrive; the pipeline container connects directly.
 #   RUN_TOKEN              (optional) bearer token for the /run and /status endpoints
 
 on:
@@ -65,6 +68,12 @@ jobs:
       - name: Install wrangler
         working-directory: cloudflare
         run: npm ci --no-fund --no-audit
+
+      - name: Configure Hyperdrive
+        working-directory: cloudflare
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: ./hyperdrive.sh
 
       - name: Build container and deploy Worker
         id: deploy

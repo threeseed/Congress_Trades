@@ -9,12 +9,16 @@ const NAME = `COALESCE(p.full_name, t.politician_name)`;
 
 const PERIODS = new Set(["1d", "1w", "2w", "1m", "3m", "6m", "1y", "5y", "10y"]);
 
+// Prefer the Hyperdrive pool (which handles TLS to the origin); fall back to
+// a direct connection with DATABASE_URL.
 function db(env) {
-  return postgres(env.DATABASE_URL, {
-    max: 1,
+  const hyperdrive = env.HYPERDRIVE?.connectionString;
+  const url = hyperdrive ?? env.DATABASE_URL;
+  return postgres(url, {
+    max: 5,
     fetch_types: false,
     prepare: false,
-    ssl: env.DATABASE_URL.includes("sslmode=disable") ? false : "require",
+    ssl: hyperdrive || url.includes("sslmode=disable") ? false : "require",
   });
 }
 

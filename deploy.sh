@@ -38,6 +38,9 @@ if [[ -z "${CLOUDFLARE_API_TOKEN:-}" ]] && ! npx wrangler whoami >/dev/null 2>&1
   npx wrangler login
 fi
 
+echo "==> Configuring Hyperdrive"
+DATABASE_URL="$DATABASE_URL" ./hyperdrive.sh
+
 echo "==> Building container image and deploying Worker"
 DEPLOY_LOG="$(npx wrangler deploy 2>&1 | tee /dev/stderr)"
 URL="$(grep -oE 'https://[a-zA-Z0-9.-]+\.workers\.dev' <<<"$DEPLOY_LOG" | head -1 || true)"

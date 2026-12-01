@@ -44,7 +44,9 @@ DATABASE_URL=postgres://user:pass@host/db ./deploy.sh --run-now
 
 `deploy.sh` builds the Docker image, deploys a Worker plus a Cloudflare Container (`cloudflare/`), stores `DATABASE_URL` and a generated `RUN_TOKEN` as secrets, and (with `--run-now`) starts the first full run. The pipeline then runs `all` daily at 06:17 UTC.
 
-Requirements: Docker running, Node.js 18+, a Cloudflare account on the Workers Paid plan (Containers), and a PostgreSQL database reachable from the internet, such as Neon or Supabase (Cloudflare does not host PostgreSQL). Set `CLOUDFLARE_API_TOKEN` for non-interactive use; otherwise wrangler opens a browser login.
+Requirements: Docker running, Node.js 18+, a Cloudflare account on the Workers Paid plan (Containers), and a PostgreSQL database. The simplest option inside Cloudflare is a **PlanetScale Postgres** database created from the Cloudflare dashboard (Storage & Databases → Hyperdrive → create database), billed through your Cloudflare account; any Postgres reachable from the internet (Neon, Supabase, RDS…) also works. Use its connection string as `DATABASE_URL`.
+
+The UI's API connects through **Cloudflare Hyperdrive** (pooled, low-latency); `cloudflare/hyperdrive.sh` creates or updates the `congress-trades` Hyperdrive config from `DATABASE_URL` and is run automatically by `deploy.sh` and the GitHub Action. The pipeline container connects to `DATABASE_URL` directly. Set `CLOUDFLARE_API_TOKEN` for non-interactive use; otherwise wrangler opens a browser login.
 
 Database connections use TLS verified against the Mozilla root store; add `?sslmode=disable` to the URL for a local database without TLS.
 
@@ -63,8 +65,8 @@ Repository secrets (Settings → Secrets and variables → Actions):
 
 | Secret | |
 |---|---|
-| `CLOUDFLARE_API_TOKEN` | Required. Token from the "Edit Cloudflare Workers" template, plus Containers: Edit |
-| `DATABASE_URL` | Required. `postgres://` URL reachable from the internet |
+| `CLOUDFLARE_API_TOKEN` | Required. Token from the "Edit Cloudflare Workers" template, plus Containers: Edit and Hyperdrive: Edit |
+| `DATABASE_URL` | Required. `postgres://` URL, e.g. a PlanetScale Postgres database created through Cloudflare |
 | `CLOUDFLARE_ACCOUNT_ID` | Only if the token can access more than one account |
 | `RUN_TOKEN` | Optional. Enables the `/run` and `/status` endpoints and the *run_now* option |
 
@@ -82,7 +84,7 @@ Run it locally against your database:
 
 ```sh
 cd cloudflare && npm install
-echo 'DATABASE_URL="postgres://user:pass@localhost/congress?sslmode=disable"' > .dev.vars
+export CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE="postgres://user:pass@localhost/congress"
 npx wrangler dev --enable-containers=false   # http://localhost:8787
 ```
 

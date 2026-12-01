@@ -19,6 +19,11 @@
       "max_instances": 1
     }
   ],
+  // Pooled database access for the UI API. The id is filled in by hyperdrive.sh
+  // (run by deploy.sh and the GitHub Action) from DATABASE_URL.
+  "hyperdrive": [
+    { "binding": "HYPERDRIVE", "id": "00000000000000000000000000000000" } // hyperdrive-id
+  ],
   "durable_objects": {
     "bindings": [{ "name": "JOB", "class_name": "PipelineJob" }]
   },
