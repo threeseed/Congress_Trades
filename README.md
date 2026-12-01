@@ -55,6 +55,19 @@ curl -X POST -H "Authorization: Bearer $RUN_TOKEN" "https://congress-trades.<sub
 curl -H "Authorization: Bearer $RUN_TOKEN" "https://congress-trades.<subdomain>.workers.dev/status"
 ```
 
+### Deploy from GitHub Actions
+
+`.github/workflows/deploy-cloudflare.yml` deploys on every push to `main` that touches the code, or on demand (Actions → Deploy to Cloudflare → Run workflow, optionally ticking *run_now* to start a full pipeline run). The URL is printed in the log and in the run summary.
+
+Repository secrets (Settings → Secrets and variables → Actions):
+
+| Secret | |
+|---|---|
+| `CLOUDFLARE_API_TOKEN` | Required. Token from the "Edit Cloudflare Workers" template, plus Containers: Edit |
+| `DATABASE_URL` | Required. `postgres://` URL reachable from the internet |
+| `CLOUDFLARE_ACCOUNT_ID` | Only if the token can access more than one account |
+| `RUN_TOKEN` | Optional. Enables the `/run` and `/status` endpoints and the *run_now* option |
+
 ## Browsing UI
 
 The deployed Worker also serves a web UI at its root URL (`cloudflare/public/index.html`, backed by read-only `/api/*` endpoints in `cloudflare/src/api.js`):
