@@ -28,6 +28,7 @@ congress_trades house --from-year 2014        # House PTRs (only filings not yet
 congress_trades senate --from 2014-01-01      # Senate PTRs (only reports not yet loaded)
 congress_trades committees                    # re-run to link newly loaded trades
 congress_trades stocks                        # details, daily prices and look-backs for every traded ticker
+congress_trades holdings                      # how long each position was held
 congress_trades roi                           # ROI since disclosure for every trade
 
 congress_trades all --from-year 2014          # everything above, in order
@@ -39,7 +40,7 @@ congress_trades all --from-year 2014          # everything above, in order
 
 | Table / view | Contents |
 |---|---|
-| `trades` | One row per disclosed transaction, both chambers: politician, owner, ticker, asset name/type, P/S/E, transaction & disclosure dates, amount range (min/max) |
+| `trades` | One row per disclosed transaction, both chambers: politician, owner, ticker, asset name/type, P/S/E, transaction & disclosure dates, amount range (min/max), partial-sale flag |
 | `politicians` | Current members (bioguide id, name, chamber, state, district, party) |
 | `committees` | Committees and subcommittees (`parent_code`) |
 | `committee_memberships` | Who sits on which committee, title and rank; `is_leader` = chair/co-chair, `is_ranking` = ranking (minority-lead) member |
@@ -47,6 +48,7 @@ congress_trades all --from-year 2014          # everything above, in order
 | `stock_prices` | Daily open/high/low/close/adj close/volume, up to 10 years |
 | `stock_price_lookbacks` | Price and % change for 1d, 1w, 2w, 1–12m and 1–10y before the latest close |
 | `trade_returns` | Per trade: close on the first trading day on/after disclosure, latest close, `roi_pct`, and `directional_roi_pct` (negated for sales) |
+| `holding_periods` / `holdings_detail` (view) | How long each position was held: purchase and sale paired first-in first-out per politician, owner and ticker. A partial sale pairs with the oldest open purchase and leaves it open; a full sale closes every open purchase. Unsold positions are `is_open` and counted up to today; a sale with no earlier purchase on record has `NULL` `days_held` |
 | `stock_roi` (view) | Per stock: first disclosure, trade count, average ROI |
 | `trades_with_committees` (view) | Trades joined with the trader's committee posts |
 

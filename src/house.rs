@@ -112,7 +112,7 @@ pub fn clean_pdf_text(text: &str) -> String {
             ),
             (Regex::new(r"\s+").unwrap(), " "),
             (Regex::new(r"(?is)^.*?name: ").unwrap(), ""),
-            (Regex::new(r"(?i)\(partial\)").unwrap(), ""),
+            (Regex::new(r"(?i)\(partial\)").unwrap(), " PARTIALSALE "),
             (Regex::new(r"(?i)401\(k\)").unwrap(), ""),
             (Regex::new(r"\x00").unwrap(), ""),
         ]
@@ -166,6 +166,7 @@ pub fn parse_ptr_text(raw: &str, entry: &IndexEntry) -> Vec<Trade> {
             ticker: Some(ticker),
             asset_name: asset_name_from(before),
             asset_type: ASSET_TYPE_RE.captures(details).map(|c| c[1].to_string()),
+            is_partial: details.contains("PARTIALSALE"),
             transaction_type: tx_type,
             transaction_date: Some(transaction_date),
             disclosure_date: dates.get(1).copied().or(entry.filing_date),
@@ -251,5 +252,6 @@ mod tests {
         assert_eq!(t[1].asset_name.as_deref(), Some("NVIDIA Corporation"));
         assert_eq!(t[1].transaction_type, Some('S'));
         assert_eq!(t[1].row_num, 2);
+        assert!(t[1].is_partial && !t[0].is_partial);
     }
 }

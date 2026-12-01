@@ -83,6 +83,20 @@ CREATE TABLE IF NOT EXISTS trades (
     comment           TEXT,
     UNIQUE (chamber, filing_id, row_num)
 );
+ALTER TABLE trades ADD COLUMN IF NOT EXISTS is_partial BOOLEAN NOT NULL DEFAULT FALSE;
+
+-- How long each position was held (FIFO lot matching per politician, owner, ticker).
+CREATE TABLE IF NOT EXISTS holding_periods (
+    holding_id         BIGSERIAL PRIMARY KEY,
+    purchase_trade_id  BIGINT REFERENCES trades(trade_id) ON DELETE CASCADE,
+    sale_trade_id      BIGINT REFERENCES trades(trade_id) ON DELETE CASCADE,
+    purchase_date      DATE,
+    sale_date          DATE,
+    days_held          INT,                         -- NULL when the purchase predates the records
+    is_open            BOOLEAN NOT NULL,            -- not sold yet: days_held runs to computed_at
+    computed_at        DATE NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS trades_ticker_idx ON trades (ticker);
 CREATE INDEX IF NOT EXISTS trades_bioguide_idx ON trades (bioguide_id);
 
@@ -99,7 +113,8 @@ CREATE TABLE IF NOT EXISTS trade_returns (
 );
 
 -- ROI per stock since it was (first) disclosed.
-CREATE OR REPLACE VIEW stock_roi AS
+DROP VIEW IF EXISTS stock_roi;
+CREATE VIEW stock_roi AS
 SELECT t.ticker,
        s.name,
        MIN(t.disclosure_date)      AS first_disclosed,
@@ -112,7 +127,8 @@ LEFT JOIN stocks s ON s.ticker = t.ticker
 GROUP BY t.ticker, s.name;
 
 -- Trades joined with the trader's committee posts.
-CREATE OR REPLACE VIEW trades_with_committees AS
+DROP VIEW IF EXISTS trades_with_committees;
+CREATE VIEW trades_with_committees AS
 SELECT t.*,
        c.code AS committee_code,
        c.name AS committee_name,
@@ -122,3 +138,17 @@ SELECT t.*,
 FROM trades t
 JOIN committee_memberships m ON m.bioguide_id = t.bioguide_id
 JOIN committees c ON c.code = m.committee_code;
+
+-- Holding periods with politician and stock.
+DROP VIEW IF EXISTS holdings_detail;
+CREATE VIEW holdings_detail AS
+SELECT h.*,
+       COALESCE(b.politician_name, s.politician_name) AS politician_name,
+       COALESCE(b.bioguide_id, s.bioguide_id)         AS bioguide_id,
+       COALESCE(b.owner, s.owner)                     AS owner,
+       COALESCE(b.ticker, s.ticker)                   AS ticker,
+       st.name                                        AS stock_name
+FROM holding_periods h
+LEFT JOIN trades b ON b.trade_id = h.purchase_trade_id
+LEFT JOIN trades s ON s.trade_id = h.sale_trade_id
+LEFT JOIN stocks st ON st.ticker = COALESCE(b.ticker, s.ticker);

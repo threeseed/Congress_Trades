@@ -191,6 +191,7 @@ pub fn parse_ptr_html(html: &str, r: &Report) -> Vec<Trade> {
             asset_name: opt(&cells[4]),
             asset_type: opt(&cells[5]),
             transaction_type: normalise_tx_type(&cells[6]),
+            is_partial: cells[6].to_lowercase().contains("partial"),
             transaction_date: parse_us_date(&cells[1]),
             disclosure_date: r.date_received,
             amount_min,
@@ -247,6 +248,7 @@ mod tests {
         assert_eq!(t[0].transaction_type, Some('S'));
         assert_eq!(t[0].amount_max, Some(50_000.0));
         assert_eq!(t[0].comment, None);
+        assert!(!t[0].is_partial);
         assert_eq!(t[0].politician_name, "Tommy Tuberville");
         assert_eq!(t[1].ticker, None);
         assert_eq!(t[1].comment.as_deref(), Some("note"));

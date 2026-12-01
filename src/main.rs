@@ -2,6 +2,7 @@
 
 mod committees;
 mod db;
+mod holdings;
 mod house;
 mod http;
 mod model;
@@ -61,9 +62,11 @@ enum Cmd {
         #[arg(long, value_delimiter = ',')]
         tickers: Vec<String>,
     },
+    /// Compute how long each position was held (FIFO lot matching).
+    Holdings,
     /// Compute ROI since disclosure for every trade.
     Roi,
-    /// Run the full pipeline: init-db, committees, house, senate, committees (link), stocks, roi.
+    /// Run the full pipeline: init-db, committees, house, senate, committees (link), stocks, holdings, roi.
     All {
         #[arg(long, default_value_t = 2014)]
         from_year: i32,
@@ -102,6 +105,7 @@ fn main() -> Result<()> {
             run_senate(&http, db.as_mut(), from, to.unwrap_or(today))
         }
         Cmd::Stocks { tickers } => run_stocks(&http, &mut db()?, tickers),
+        Cmd::Holdings => run_holdings(&mut db()?, today),
         Cmd::Roi => run_roi(&mut db()?),
         Cmd::All { from_year } => {
             let mut db = db()?;
@@ -112,6 +116,7 @@ fn main() -> Result<()> {
             run_senate(&http, Some(&mut db), from, today)?;
             run_committees(&http, &mut db)?;
             run_stocks(&http, &mut db, vec![])?;
+            run_holdings(&mut db, today)?;
             run_roi(&mut db)
         }
     }
@@ -133,7 +138,7 @@ fn emit(db: Option<&mut Db>, trades: &[Trade]) -> Result<()> {
                         "type": t.transaction_type.map(String::from),
                         "transaction_date": t.transaction_date.map(|d| d.to_string()),
                         "disclosure_date": t.disclosure_date.map(|d| d.to_string()),
-                        "amount_min": t.amount_min, "amount_max": t.amount_max, "comment": t.comment,
+                        "partial": t.is_partial, "amount_min": t.amount_min, "amount_max": t.amount_max, "comment": t.comment,
                     })
                 );
             }
@@ -245,6 +250,14 @@ fn run_stocks(http: &Http, db: &mut Db, tickers: Vec<String>) -> Result<()> {
     }
     let named = db.backfill_stock_names()?;
     eprintln!("stocks: {ok} updated, {failed} failed, {named} names from filings");
+    Ok(())
+}
+
+fn run_holdings(db: &mut Db, today: NaiveDate) -> Result<()> {
+    let h = holdings::compute(db.holding_trades()?, today);
+    db.save_holdings(&h, today)?;
+    let open = h.iter().filter(|x| x.is_open).count();
+    eprintln!("holdings: {} periods ({open} still open)", h.len());
     Ok(())
 }
 

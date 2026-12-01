@@ -1,6 +1,7 @@
 //! PostgreSQL persistence.
 
 use crate::committees::Dataset;
+use crate::holdings::{Holding, HoldingTrade};
 use crate::model::Trade;
 use crate::roi::TradeReturn;
 use crate::stocks::{DailyPrice, Lookback, StockInfo};
@@ -50,8 +51,8 @@ impl Db {
         let stmt = tx.prepare(
             "INSERT INTO trades (chamber, filing_id, row_num, filing_year, politician_name, bioguide_id, state_district,
                 owner, ticker, asset_name, asset_type, transaction_type, transaction_date, disclosure_date,
-                amount_min, amount_max, comment)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::float8,$16::float8,$17)
+                amount_min, amount_max, comment, is_partial)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::float8,$16::float8,$17,$18)
              ON CONFLICT (chamber, filing_id, row_num) DO NOTHING",
         )?;
         let mut n = 0;
@@ -77,6 +78,7 @@ impl Db {
                     &t.amount_min,
                     &t.amount_max,
                     &t.comment,
+                    &t.is_partial,
                 ],
             )?;
         }
@@ -252,6 +254,57 @@ impl Db {
                 (r.get(0), r.get(1), r.get(2), t.and_then(|s| s.chars().next()))
             })
             .collect())
+    }
+
+    pub fn holding_trades(&mut self) -> Result<Vec<HoldingTrade>> {
+        Ok(self
+            .0
+            .query(
+                "SELECT trade_id, COALESCE(bioguide_id, politician_name), COALESCE(owner, ''), ticker,
+                        transaction_type::text, is_partial, transaction_date
+                 FROM trades
+                 WHERE ticker IS NOT NULL AND transaction_date IS NOT NULL AND transaction_type IN ('P', 'S')",
+                &[],
+            )?
+            .iter()
+            .map(|r| {
+                let ty: String = r.get(4);
+                HoldingTrade {
+                    trade_id: r.get(0),
+                    key: (r.get(1), r.get(2), r.get(3)),
+                    tx_type: ty.chars().next().unwrap_or(' '),
+                    is_partial: r.get(5),
+                    date: r.get(6),
+                }
+            })
+            .collect())
+    }
+
+    /// Replace all holding periods (they are recomputed from scratch).
+    pub fn save_holdings(&mut self, holdings: &[Holding], as_of: NaiveDate) -> Result<()> {
+        let mut tx = self.0.transaction()?;
+        tx.execute("DELETE FROM holding_periods", &[])?;
+        let stmt = tx.prepare(
+            "INSERT INTO holding_periods (purchase_trade_id, sale_trade_id, purchase_date, sale_date, days_held, is_open, computed_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7)",
+        )?;
+        for h in holdings {
+            let days = h.days_held.map(|d| d as i32);
+            tx.execute(
+                &stmt,
+                &[
+                    &h.purchase_trade_id,
+                    &h.sale_trade_id,
+                    &h.purchase_date,
+                    &h.sale_date,
+                    &days,
+                    &h.is_open,
+                    &as_of,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn save_return(&mut self, trade_id: i64, r: &TradeReturn) -> Result<()> {

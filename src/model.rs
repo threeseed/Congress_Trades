@@ -31,6 +31,8 @@ pub struct Trade {
     pub asset_name: Option<String>,
     pub asset_type: Option<String>,
     pub transaction_type: Option<char>,
+    /// Sale of only part of the position.
+    pub is_partial: bool,
     pub transaction_date: Option<NaiveDate>,
     pub disclosure_date: Option<NaiveDate>,
     pub amount_min: Option<f64>,
