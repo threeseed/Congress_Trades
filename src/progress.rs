@@ -4,7 +4,33 @@
 
 use crate::store::{multi_insert, Lit};
 use chrono::Utc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+/// Stop cleanly on SIGTERM/SIGINT (container shutdown): the current item
+/// finishes, progress is saved and the run is recorded as interrupted.
+pub fn install_signal_handler() {
+    let _ = ctrlc::set_handler(|| {
+        if STOP.swap(true, Ordering::SeqCst) {
+            std::process::exit(130); // second signal: give up immediately
+        }
+        eprintln!("stop requested; finishing the current item");
+    });
+}
+
+pub fn stopping() -> bool {
+    STOP.load(Ordering::SeqCst)
+}
+
+/// Error out of a work loop once a stop was requested.
+pub fn check_stop() -> anyhow::Result<()> {
+    if stopping() {
+        anyhow::bail!("interrupted: stop requested (SIGTERM)");
+    }
+    Ok(())
+}
 
 pub const FLUSH_EVERY: Duration = Duration::from_secs(10);
 const MAX_BUFFERED_LOGS: usize = 100;

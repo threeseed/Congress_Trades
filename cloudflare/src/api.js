@@ -227,7 +227,9 @@ async function portfolio(db, q) {
 // A run whose heartbeat is older than 10 minutes while "running" is reported as stalled.
 const RUN_COLS = `run_id, command, started_at, updated_at, finished_at, current_step, errors, error,
   CASE WHEN status = 'running' AND updated_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-10 minutes')
-       THEN 'stalled' ELSE status END AS status`;
+       THEN 'stalled'
+       WHEN status = 'failed' AND error LIKE 'interrupted%' THEN 'interrupted'
+       ELSE status END AS status`;
 
 async function runs(db, q) {
   return all(db, `SELECT ${RUN_COLS} FROM pipeline_runs ORDER BY run_id DESC LIMIT ?`, intParam(q.get("limit"), 20, 1, 50));

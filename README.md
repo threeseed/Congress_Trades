@@ -46,7 +46,7 @@ D1 bills per row written, so every step writes only what changed:
 - **ROI and days held:** these change every day, so they are computed in views (`trade_returns`, `holdings_detail`) from stored entry prices and the latest close, not rewritten.
 - **Look-backs:** the 25 period snapshots per ticker are upserted only when their values change (in practice once per trading day).
 
-Each step logs how many rows it wrote. In `all`, a failing step (e.g. a source site being down) is logged and the remaining steps still run; the run is then marked failed with the list of failed steps. Re-running a step with no new data writes 0 rows.
+Each step logs how many rows it wrote. If the container is stopped (platform restart, redeploy), the pipeline finishes the item it is on, saves its progress and records the run as *interrupted*; the Worker then resumes it automatically, up to 3 times, and the resumed run skips work already saved. The Worker keeps its Durable Object awake with a one-minute alarm while the container runs, since Cloudflare otherwise shuts an idle object and its container down. In `all`, a failing step (e.g. a source site being down) is logged and the remaining steps still run; the run is then marked failed with the list of failed steps. Re-running a step with no new data writes 0 rows.
 
 ## Deploy to Cloudflare
 
