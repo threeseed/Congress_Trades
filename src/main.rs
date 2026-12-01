@@ -86,6 +86,8 @@ enum Cmd {
     },
     /// Compute how long each position was held (FIFO lot matching).
     Holdings,
+    /// Rebuild the pre-aggregated tables the UI reads (run at the end of `all`).
+    Aggregate,
     /// Record entry prices for new trades (ROI since disclosure is computed in the `trade_returns` view).
     Roi,
     /// Run the full pipeline: init-db, committees, house, senate, committees (link), stocks, holdings, roi.
@@ -145,6 +147,7 @@ fn main() -> Result<()> {
         }
         Cmd::Holdings => tracked(&|db| run_holdings(db, today)),
         Cmd::Roi => tracked(&|db| run_roi(db)),
+        Cmd::Aggregate => tracked(&|db| run_aggregate(db)),
         Cmd::All { from_year } => tracked(&|db| {
             // Each step runs even if an earlier one failed; the run reports all failures.
             let from = NaiveDate::from_ymd_opt(from_year, 1, 1).unwrap_or(today);
@@ -181,6 +184,9 @@ fn main() -> Result<()> {
             progress::check_stop()?;
             let r = progress::guard(|| run_roi(db));
             attempt(db, "roi", r);
+            progress::check_stop()?;
+            let r = progress::guard(|| run_aggregate(db));
+            attempt(db, "aggregate", r);
             progress::check_stop()?;
             db.end_step("done"); // the last step succeeded unless `attempt` marked it failed
             if failed.is_empty() {
@@ -528,6 +534,14 @@ fn run_holdings(db: &mut Db, today: NaiveDate) -> Result<()> {
             h.len()
         ),
     );
+    Ok(())
+}
+
+fn run_aggregate(db: &mut Db) -> Result<()> {
+    db.step("aggregate", 1);
+    let n = db.refresh_aggregates()?;
+    db.tick("summary tables");
+    db.log(Level::Info, &format!("aggregate: {n} summary rows written"));
     Ok(())
 }
 

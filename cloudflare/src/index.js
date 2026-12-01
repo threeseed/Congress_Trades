@@ -12,7 +12,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { handleApi } from "./api.js";
 
-const COMMANDS = ["all", "init-db", "committees", "house", "senate", "stocks", "holdings", "roi"];
+const COMMANDS = ["all", "init-db", "committees", "house", "senate", "stocks", "holdings", "roi", "aggregate"];
 const MAX_RUNTIME_MS = 6 * 60 * 60 * 1000;
 // A Durable Object that is not handling anything is shut down by Cloudflare, and
 // its container gets SIGTERM (then SIGKILL 15 minutes later). An alarm loop keeps

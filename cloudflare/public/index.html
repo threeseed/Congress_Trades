@@ -334,7 +334,7 @@ loaders.portfolio = () => render($("#portfolio"), "/api/portfolio", (d) => {
 });
 
 // Status: run progress and logs
-const ALL_STEPS = ["committees", "house", "senate", "link politicians", "stocks", "holdings", "roi"];
+const ALL_STEPS = ["committees", "house", "senate", "link politicians", "stocks", "holdings", "roi", "aggregate"];
 const st = { runId: null, lastLog: 0, timer: null, level: "" };
 const ago = (iso) => {
   if (!iso) return "—";
